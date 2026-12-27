@@ -49,10 +49,30 @@ MfsBSD **НЕ** підтримує IPv6.
     Повний синтаксис:
     ```
     # sh gozfs.sh -p <geom_provider> -s <swap_partition_size> -S <zfs_partition_size> -n <zpoolname> -f <ftphost>
-    [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -M <size_memory_disk> -o <offset_end_disk> -a <ashift_disk> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
-    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> ]
-    [ -g <gateway> [-i <iface>] -I <IP_address/mask> ]
+    [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -o <offset_end_disk> -a <ashift_disk> -B <boot_mode>
+    -E <encryption_mode> -e <passphrase_file> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
+    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
+    [ -g <gateway> [-i <iface>] -I <IP_address/mask> -N <dns1,dns2,...> ]
     ```
+
+    Опції:
+    - `-f` - URL каталогу з `base.txz`, `kernel.txz` та `lib32.txz`. За замовчуванням - FreeBSD 14.5-RELEASE. Скрипт перевіряє доступність файлів до того, як чіпати диски.
+    - `-B` - режим завантаження: `auto` (за замовчуванням), `bios`, `uefi` або `hybrid`.
+    - `-x` - встановити також налагоджувальні набори (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
+    - `-N` - DNS-сервери для нової системи, через кому.
+    - `-E native` - створити додатковий зашифрований датасет `<zpoolname>/encrypted` (aes-256-gcm) з точкою монтування `/encrypted`. За замовчуванням вимкнено.
+    - `-e` - файл з паролем шифрування у першому рядку (8-512 байт). Без `-e` пароль береться зі змінної середовища `ZFS_ENCRYPT_PASSPHRASE` або запитується в терміналі.
+
+    Приклад із шифруванням:
+
+        sh gozfs.sh -p ada0 -s4G -n tank -E native -e /root/zfs.key
+
+    - Шифрується лише `/encrypted`. Корінь, `/home`, `/var` та swap **не** шифруються.
+    - Завантаження не чекає на пароль. Після кожного завантаження треба зайти через ssh і розблокувати датасет:
+
+            zfs load-key tank/encrypted && zfs mount tank/encrypted
+
+    - Поки датасет заблокований, порожній каталог `/encrypted` захищений від запису (прапорець `schg`), щоб туди нічого не потрапило у відкритому вигляді.
 
 - `install_mfsbsd_iso.sh`
 

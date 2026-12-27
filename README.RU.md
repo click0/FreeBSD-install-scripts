@@ -49,9 +49,30 @@ MfsBSD **НЕ** поддерживает IPv6.
     Полный синтаксис:
     ```
     # sh gozfs.sh -p <geom_provider> -s <swap_partition_size> -S <zfs_partition_size> -n <zpoolname> -f <ftphost>
-    [ -m <zpool-raidmode> -d <distdir> -M <size_memory_disk> -o <offset_end_disk> -a <ashift_disk> -P <new_password>]
-    [ -g <gateway> [-i <iface>] -I <IP_address/mask> ]
+    [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -o <offset_end_disk> -a <ashift_disk> -B <boot_mode>
+    -E <encryption_mode> -e <passphrase_file> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
+    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
+    [ -g <gateway> [-i <iface>] -I <IP_address/mask> -N <dns1,dns2,...> ]
     ```
+
+    Опции:
+    - `-f` - URL каталога с `base.txz`, `kernel.txz` и `lib32.txz`. По умолчанию - FreeBSD 14.5-RELEASE. Скрипт проверяет доступность файлов до того, как трогать диски.
+    - `-B` - режим загрузки: `auto` (по умолчанию), `bios`, `uefi` или `hybrid`.
+    - `-x` - установить также отладочные наборы (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
+    - `-N` - DNS-серверы для новой системы, через запятую.
+    - `-E native` - создать дополнительный зашифрованный датасет `<zpoolname>/encrypted` (aes-256-gcm) с точкой монтирования `/encrypted`. По умолчанию выключено.
+    - `-e` - файл с паролем шифрования в первой строке (8-512 байт). Без `-e` пароль берётся из переменной окружения `ZFS_ENCRYPT_PASSPHRASE` или запрашивается в терминале.
+
+    Пример с шифрованием:
+
+        sh gozfs.sh -p ada0 -s4G -n tank -E native -e /root/zfs.key
+
+    - Шифруется только `/encrypted`. Корень, `/home`, `/var` и swap **не** шифруются.
+    - Загрузка не ждёт пароль. После каждой загрузки нужно зайти по ssh и разблокировать датасет:
+
+            zfs load-key tank/encrypted && zfs mount tank/encrypted
+
+    - Пока датасет заблокирован, пустой каталог `/encrypted` защищён от записи (флаг `schg`), чтобы туда ничего не попало в открытом виде.
 
 - `install_mfsbsd_iso.sh`
 

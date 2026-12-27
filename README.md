@@ -49,10 +49,30 @@ MfsBSD does **NOT** support IPv6.
     Full syntax:
     ```
     # sh gozfs.sh -p <geom_provider> -s <swap_partition_size> -S <zfs_partition_size> -n <zpoolname> -f <ftphost>
-    [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -M <size_memory_disk> -o <offset_end_disk> -a <ashift_disk> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
-    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> ]
-    [ -g <gateway> [-i <iface>] -I <IP_address/mask> ]
+    [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -o <offset_end_disk> -a <ashift_disk> -B <boot_mode>
+    -E <encryption_mode> -e <passphrase_file> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
+    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
+    [ -g <gateway> [-i <iface>] -I <IP_address/mask> -N <dns1,dns2,...> ]
     ```
+
+    Options:
+    - `-f` - URL of the directory with `base.txz`, `kernel.txz` and `lib32.txz`. The default is FreeBSD 14.5-RELEASE. The script checks that the files are available before it touches the disks.
+    - `-B` - boot mode: `auto` (default), `bios`, `uefi` or `hybrid`.
+    - `-x` - also install the debug sets (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
+    - `-N` - DNS servers for the new system, separated by commas.
+    - `-E native` - create an additional encrypted dataset `<zpoolname>/encrypted` (aes-256-gcm), mounted at `/encrypted`. Off by default.
+    - `-e` - file with the encryption passphrase in its first line (8-512 bytes). Without `-e`, the passphrase is taken from the `ZFS_ENCRYPT_PASSPHRASE` environment variable or asked for on the terminal.
+
+    Encryption example:
+
+        sh gozfs.sh -p ada0 -s4G -n tank -E native -e /root/zfs.key
+
+    - Only `/encrypted` is encrypted. The root, `/home`, `/var` and swap are **not**.
+    - The boot does not wait for the passphrase. After every boot, log in over ssh and unlock the dataset:
+
+            zfs load-key tank/encrypted && zfs mount tank/encrypted
+
+    - While the dataset is locked, the empty `/encrypted` directory is write-protected (`schg` flag), so nothing gets there in plain text.
 
 - `install_mfsbsd_iso.sh`
 
