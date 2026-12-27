@@ -5,6 +5,14 @@
 Add disk encryption support to the `gozfs.sh` installation script.
 Two approaches: GELI (FreeBSD native) and ZFS native encryption (OpenZFS 2.0+).
 
+## Status
+
+Implemented in `gozfs.sh` (`-E native`): one additional encrypted dataset, `<poolname>/encrypted`, mounted at `/encrypted`.
+It is unlocked manually after boot, the boot does not wait for the passphrase.
+
+**Not** implemented: encryption of the whole system. Neither Option A (GELI) nor the layout of Option B with an encrypted root exists yet,
+so the root, `/home`, `/var` and swap are not encrypted. The rest of this document describes that remaining work.
+
 ## Encryption Methods
 
 ### Option A: GELI (geom_eli)
@@ -85,17 +93,18 @@ Per-dataset encryption within ZFS. Requires FreeBSD 13.0+.
 ## New CLI Option
 
 ```
--E <encryption_mode>    Encryption mode: none (default), geli, native
+-E <encryption_mode>    Encryption mode: none (default), native; geli is not implemented
+-e <passphrase_file>    File with the passphrase for -E native
 ```
 
 ## Shared Requirements (both methods)
 
-- [ ] Password prompt during install (interactive) or accept via `-P` option
+- [x] Password prompt during install (interactive), `-e` file or `ZFS_ENCRYPT_PASSPHRASE` (native only)
 - [ ] Swap encryption (GELI onetime for both methods)
 - [ ] Update `loader.conf` with required modules
 - [ ] Update `check_size()` to account for GELI overhead (~0.5% + metadata)
 - [ ] Test matrix: BIOS/UEFI/hybrid x GELI/native x single/mirror/raidz
-- [ ] Documentation in README files (EN, RU, UK)
+- [x] Documentation in README files (EN, RU, UK) for `/encrypted`
 
 ## ESP and Encryption
 
