@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.26
+# Current Version: 2.27
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -27,8 +27,8 @@
 # Execute the script with the following parameter:
 #
 # -p sets the geom provider to use, you can use multiple. Add a name for the GPT labels: -p ad4=black -p ad6=white
-# -s sets the swap_partition_size to create, you can use m/M for megabyte or g/G for gigabyte
-# -S sets the zfs_partition_size to create, you can use m/M for megabyte or g/G for gigabyte, default is all available size
+# -s sets the swap_partition_size to create, you can use k, m, g or t (1024 based), only whole numbers
+# -S sets the zfs_partition_size to create, you can use k, m, g or t (1024 based), default is all available size
 # -n sets the name of the zpool to create
 # -m sets the zpool raid-mode, stripe (only single disk), mirror (at least two disks) and raidz (at least three disks) or raid10 with at least 4 disks
 # -d sets local directory to get distribution packages from
@@ -329,23 +329,54 @@ if [ "$((devcount % 2))" -ne "0" ] && [ "$mode" = "raid10" ]; then
 	exit 1
 fi
 
+# Convert a size with an optional k, m, g or t suffix to bytes.
+# $2 is the size of one unit when there is no suffix.
+size_to_bytes() {
+	case "$1" in
+		*[kK]) _unit=1024 ;;
+		*[mM]) _unit=1048576 ;;
+		*[gG]) _unit=1073741824 ;;
+		*[tT]) _unit=1099511627776 ;;
+		*) _unit=$2 ;;
+	esac
+	_number=${1%[kKmMgGtT]}
+	case "$_number" in
+		'' | . | *[!0-9.]* | *.*.*) return 1 ;;
+	esac
+	echo "$_number * $_unit / 1" | bc
+}
+
+# Do the partitions fit on every disk? Called before the disks are touched.
 check_size() {
-	ref_disk_size=$(gpart list ${ref_disk} | grep 'Mediasize' | awk '{print $2}')
-	if [ "${zfs_partition_size}" ]; then
-		_zfs_partition_size=$(echo "${zfs_partition_size}" | awk '{print tolower($0)}' |
-			sed -Ees:g:km:g -es:m:kk:g -es:k:"*2b":g -es:b:"*128w":g -es:w:"*4 ":g -e"s:(^|[^0-9])0x:\1\0X:g" -ey:x:"*": |
-			bc | sed 's:\.[0-9]*$::g')
+	case "$swap_partition_size" in
+		*.*) exerr "Invalid swap size: $swap_partition_size. Use a whole number, for example 1536m." ;;
+	esac
+	if [ -n "$zfs_partition_size" ]; then
+		_zfs_partition_size=$(size_to_bytes "$zfs_partition_size" 1) \
+			|| exerr "Invalid ZFS partition size: $zfs_partition_size. Use for example 500m, 20g or 1t."
 	fi
-	if [ "${swap_partition_size}" ]; then
-		_swap_partition_size=$(echo "${swap_partition_size}" | awk '{print tolower($0)}' |
-			sed -Ees:g:km:g -es:m:kk:g -es:k:"*2b":g -es:b:"*128w":g -es:w:"*4 ":g -e"s:(^|[^0-9])0x:\1\0X:g" -ey:x:"*": |
-			bc | sed 's:\.[0-9]*$::g')
-	fi
-	total_size=$((_zfs_partition_size + _swap_partition_size + 162))
-	if [ "${total_size}" -gt "${ref_disk_size}" ]; then
-		echo "ERROR: The current settings for the partitions sizes will not fit onto your disk."
-		exit 1
-	fi
+	for disk in $provider; do
+		get_disk_labelname
+		_sector=$(diskinfo "/dev/$disk" | awk '{print $2}')
+		_media=$(diskinfo "/dev/$disk" | awk '{print $3}')
+		[ -n "$_media" ] || exerr "ERROR: could not read the size of disk $disk"
+		# gpart counts a size without a suffix in sectors
+		_swap=$(size_to_bytes "$swap_partition_size" "$_sector") \
+			|| exerr "Invalid swap size: $swap_partition_size. Use for example 512m or 4g."
+		# 1 MB for the partition tables and the alignment
+		_free=$((_media - 1048576 - _swap))
+		if [ "$boot_mode" = "bios" ] || [ "$boot_mode" = "hybrid" ]; then
+			_free=$((_free - 1024 * _sector))
+		fi
+		if [ "$boot_mode" = "uefi" ] || [ "$boot_mode" = "hybrid" ]; then
+			_free=$((_free - $(size_to_bytes "$esp_size" "$_sector")))
+		fi
+		_zfs=$((${_zfs_partition_size:-$_free} - offset * _sector))
+		# ZFS does not accept a device smaller than 64 MB
+		if [ "$_zfs" -gt "$_free" ] || [ "$_zfs" -lt 67108864 ]; then
+			exerr "ERROR: The partitions do not fit on disk $disk ($((_media / 1048576)) MB) or less than 64 MB is left for ZFS: swap ${swap_partition_size}, ZFS ${zfs_partition_size:-all the rest}, boot mode ${boot_mode}.\nThe disks were not changed."
+		fi
+	done
 }
 
 get_disk_labelname() {
@@ -359,6 +390,8 @@ for disk in $provider; do
 	get_disk_labelname
 	[ -e "/dev/$disk" ] || exerr "ERROR: disk $disk does not exist"
 done
+swap_partition_size=${swap_partition_size:-"0"}
+check_size
 if [ -n "$distdir" ]; then
 	[ -d "$distdir" ] || exerr "Distribution directory not found: $distdir"
 	# absolute path: the sets are unpacked after "cd $destdir"
@@ -424,10 +457,6 @@ for disk in $provider; do
 		ref_disk=$disk
 	fi
 done
-
-# check if the size fits
-swap_partition_size=${swap_partition_size:-"0"}
-check_size
 
 echo
 echo "NOTICE: Using ${ref_disk} (smallest or only disk) as reference disk for calculation offsets"
