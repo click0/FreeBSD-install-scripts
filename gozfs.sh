@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.28
+# Current Version: 2.29
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -360,6 +360,12 @@ check_size() {
 		_sector=$(diskinfo "/dev/$disk" | awk '{print $2}')
 		_media=$(diskinfo "/dev/$disk" | awk '{print $3}')
 		[ -n "$_media" ] || exerr "ERROR: could not read the size of disk $disk"
+		# a BIOS reads only 512-byte sectors
+		if [ "$_sector" -gt 512 ] && [ "$boot_mode" = "bios" ]; then
+			exerr "ERROR: disk $disk has ${_sector}-byte sectors, a BIOS can not boot from it. Boot the server through UEFI and use -B uefi.\nThe disks were not changed."
+		elif [ "$_sector" -gt 512 ] && [ "$boot_mode" = "hybrid" ]; then
+			echo "WARN: disk $disk has ${_sector}-byte sectors, it will boot only through UEFI"
+		fi
 		# gpart counts a size without a suffix in sectors
 		_swap=$(size_to_bytes "$swap_partition_size" "$_sector") \
 			|| exerr "Invalid swap size: $swap_partition_size. Use for example 512m or 4g."
@@ -488,22 +494,6 @@ done
 # visible lives elsewhere: the check above looks only at plain disks.
 check_other_pools ""
 
-smallest_disk_size='0'
-echo "Checking disks for size:"
-for disk in $provider; do
-	get_disk_labelname
-	disk_size=$(gpart show $disk | grep '\- free \-' | awk '{print $2}')
-	echo " -> $disk - total size $disk_size"
-	if [ "$smallest_disk_size" -gt "$disk_size" ] || [ "$smallest_disk_size" -eq "0" ]; then
-		smallest_disk_size=$disk_size
-		ref_disk=$disk
-	fi
-done
-
-echo
-echo "NOTICE: Using ${ref_disk} (smallest or only disk) as reference disk for calculation offsets"
-echo
-
 # Create BIOS boot partition
 if [ "$boot_mode" = "bios" ] || [ "$boot_mode" = "hybrid" ]; then
 	echo "Creating GPT BIOS boot partition on disks:"
@@ -538,17 +528,24 @@ if [ "${swap_partition_size}" ] && [ "${swap_partition_size}" != "0" ]; then
 	done
 fi
 
-###offset=$(gpart show ${ref_disk} | grep '\- free \-' | tail -n 1 | awk '{print $1}')
-last_partition_disk_size=$(gpart show ${ref_disk} | grep '\- free \-' | tail -n 1 | awk '{print $2}')
-sector_size=$(gpart list ${ref_disk} | awk '/Sectorsize:/{print $2; exit}')
-[ -z "${sector_size}" ] && sector_size=512
-if [ "${zfs_partition_size}" ] && [ "${last_partition_disk_size}" -le "${smallest_disk_size}" ]; then
-	size_string="-s $((_zfs_partition_size / sector_size - offset))"
-else
-	size_string="-s $((last_partition_disk_size - offset))"
-fi
+# The ZFS partition has the same size on all disks: what fits on the smallest one.
+# In bytes, because the disks can have sectors of different size.
+zfs_bytes=""
+for disk in $provider; do
+	get_disk_labelname
+	sector_size=$(diskinfo "/dev/$disk" | awk '{print $2}')
+	if [ -n "$zfs_partition_size" ]; then
+		disk_bytes=$((_zfs_partition_size - offset * sector_size))
+	else
+		free_sectors=$(gpart show $disk | grep '\- free \-' | tail -n 1 | awk '{print $2}')
+		disk_bytes=$(((free_sectors - offset) * sector_size))
+	fi
+	if [ -z "$zfs_bytes" ] || [ "$disk_bytes" -lt "$zfs_bytes" ]; then
+		zfs_bytes=$disk_bytes
+	fi
+done
 
-echo "Creating GPT ZFS partition on with size ${zfs_partition_size} on disks: "
+echo "Creating GPT ZFS partition with size $((zfs_bytes / 1048576)) MB on disks: "
 counter=0
 if [ "$mode" = "raid10" ]; then
 	labellist=" mirror "
@@ -556,7 +553,8 @@ fi
 for disk in $provider; do
 	get_disk_labelname
 	echo " ->  ${disk} (Label: ${label})"
-	gpart add -t freebsd-zfs ${size_string} ${gpart_align_arg} -l system-${label} ${disk} >/dev/null
+	sector_size=$(diskinfo "/dev/$disk" | awk '{print $2}')
+	gpart add -t freebsd-zfs -s $((zfs_bytes / sector_size)) ${gpart_align_arg} -l system-${label} ${disk} >/dev/null
 
 	counter=$((counter + 1))
 	labellist="${labellist} gpt/system-${label}${nop_suffix}"
