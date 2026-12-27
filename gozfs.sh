@@ -402,12 +402,10 @@ other_disk_devices() {
 	_our_disks=" "
 	for disk in $provider; do
 		get_disk_labelname
-		# nvd0 is a link to nda0
-		_real=$(realpath "/dev/$disk")
-		_our_disks="$_our_disks${_real#/dev/} "
+		_our_disks="$_our_disks$disk "
 		# not a plain disk: can not tell which disks it uses
 		case "$_all_disks" in
-			*" ${_real#/dev/} "*) ;;
+			*" $disk "*) ;;
 			*) return ;;
 		esac
 	done
