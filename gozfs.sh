@@ -778,6 +778,14 @@ elif [ -n "${ssh_key_dir}${ssh_key_file}" ]; then
 	rm -f "${root_dir}/authorized_keys"
 fi
 
+# The loader calls the screen "vidconsole" under BIOS and "efi" under UEFI.
+# With the wrong name the boot menu is shown on the serial port only.
+case "$boot_mode" in
+	uefi) loader_console="comconsole,efi" ;;
+	hybrid) loader_console="comconsole,efi,vidconsole" ;;
+	*) loader_console="comconsole,vidconsole" ;;
+esac
+
 cat <<EOF >>$destdir/boot/loader.conf
 zfs_load="YES"
 vfs.root.mountfrom="zfs:$poolname/ROOT/default"
@@ -792,7 +800,7 @@ debug.acpi.disabled="thermal"
 boot_multicons="YES"
 boot_serial="YES"
 comconsole_speed="115200"
-console="comconsole,vidconsole"
+console="$loader_console"
 
 ## Minimize mode
 #beastie_disable="YES"
