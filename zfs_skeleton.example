@@ -1,18 +1,24 @@
+# Example of a dataset layout for gozfs.sh: -z <file> or -Z <url>.
+# It repeats the default layout of the script, change it to your needs.
+#
+# $poolname is set by gozfs.sh. The pool itself and $poolname/ROOT/default,
+# mounted at /, already exist at this point.
+# The pool has mountpoint=none, so every top-level dataset needs its own
+# mountpoint. The nested ones inherit it: $poolname/usr/home -> /usr/home.
+#
+# /usr and /var are containers (canmount=off): what has no dataset of its own,
+# such as /var/db/pkg, stays in the boot environment together with the system.
 
-zfs create $poolname/usr
-zfs create $poolname/var
-zfs create -o compression=on    -o exec=on      -o setuid=off   $poolname/tmp
+zfs create -o canmount=off      -o mountpoint=/usr              $poolname/usr
+zfs create -o canmount=off      -o mountpoint=/var              $poolname/var
+zfs create                      -o mountpoint=/tmp              -o exec=on      -o setuid=off   $poolname/tmp
 zfs create                      -o exec=on      -o setuid=off   $poolname/usr/ports
 zfs create -o compression=off   -o exec=off     -o setuid=off   $poolname/usr/ports/distfiles
 zfs create -o compression=off   -o exec=off     -o setuid=off   $poolname/usr/ports/packages
 zfs create                      -o exec=on      -o setuid=off   $poolname/usr/src
-zfs create                      -o exec=off     -o setuid=off   $poolname/usr/home
+zfs create                      -o exec=on      -o setuid=off   $poolname/usr/home
+zfs create                      -o exec=off     -o setuid=off   $poolname/var/audit
 zfs create                      -o exec=off     -o setuid=off   $poolname/var/crash
-zfs create                      -o exec=off     -o setuid=off   $poolname/var/db
-zfs create                      -o exec=on      -o setuid=off   $poolname/var/db/pkg
-zfs create                      -o exec=on      -o setuid=off   $poolname/var/ports
-zfs create                      -o exec=off     -o setuid=off   $poolname/var/empty
 zfs create                      -o exec=off     -o setuid=off   $poolname/var/log
 zfs create -o compression=gzip  -o exec=off     -o setuid=off   $poolname/var/mail
-zfs create                      -o exec=off     -o setuid=off   $poolname/var/run
 zfs create                      -o exec=on      -o setuid=off   $poolname/var/tmp
