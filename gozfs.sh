@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.25
+# Current Version: 2.26
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -48,7 +48,7 @@
 
 [ "${DEBUG:-}" = "1" ] && set -x
 
-ftphost="http://ftp.de.freebsd.org/FreeBSD/releases/amd64/amd64/14.5-RELEASE"
+ftphost="http://ftp.de.freebsd.org/FreeBSD/releases/amd64/amd64/15.2-RELEASE"
 ftp_mirror_list="ftp6.ua ftp1.fr ftp2.de"
 filelist="base lib32 kernel"
 filelist_debug="base-dbg lib32-dbg kernel-dbg"

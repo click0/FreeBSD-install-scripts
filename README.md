@@ -56,7 +56,7 @@ MfsBSD does **NOT** support IPv6.
     ```
 
     Options:
-    - `-f` - URL of the directory with `base.txz`, `kernel.txz` and `lib32.txz`. The default is FreeBSD 14.5-RELEASE. The script checks that the files are available before it touches the disks.
+    - `-f` - URL of the directory with `base.txz`, `kernel.txz` and `lib32.txz`. The default is FreeBSD 15.2-RELEASE. The script checks that the files are available before it touches the disks.
     - `-B` - boot mode: `auto` (default), `bios`, `uefi` or `hybrid`.
     - `-x` - also install the debug sets (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
     - `-N` - DNS servers for the new system, separated by commas.
