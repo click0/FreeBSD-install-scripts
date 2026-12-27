@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.27
+# Current Version: 2.28
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -384,14 +384,64 @@ get_disk_labelname() {
 	disk=${disk%%=*}
 }
 
+# A pool with our name on a disk outside of this install makes "zpool import
+# $poolname" ambiguous ("more than one matching pool"), and the new system could
+# mount the wrong root. $1 is added to the message, the rest goes to zpool import.
+check_other_pools() {
+	_hint=$1
+	shift
+	if zpool import "$@" 2>/dev/null | awk -v p="$poolname" '$1 == "pool:" && $2 == p { found = 1 } END { exit !found }'; then
+		zpool import "$@" 2>/dev/null
+		exerr "A pool named '$poolname' exists on a disk that is not part of this install (see above).\nClear it (zpool labelclear -f <partition>), add the disk with -p, or choose another name with -n.$_hint"
+	fi
+}
+
+# Print "-d <device>" for the disks outside of this install and their partitions.
+other_disk_devices() {
+	_all_disks=" $(sysctl -n kern.disks) "
+	_our_disks=" "
+	for disk in $provider; do
+		get_disk_labelname
+		_our_disks="$_our_disks$disk "
+		# not a plain disk: can not tell which disks it uses
+		case "$_all_disks" in
+			*" $disk "*) ;;
+			*) return ;;
+		esac
+	done
+	for disk in $_all_disks; do
+		case "$_our_disks" in
+			*" $disk "*) continue ;;
+		esac
+		for _dev in "/dev/$disk" "/dev/$disk"[ps][0-9]*; do
+			[ -e "$_dev" ] && printf ' -d %s' "$_dev"
+		done
+	done
+}
+
 # Last checks before the disks are touched: a missing disk or distribution set
 # must not be noticed only after the disks have been wiped.
 for disk in $provider; do
 	get_disk_labelname
 	[ -e "/dev/$disk" ] || exerr "ERROR: disk $disk does not exist"
+	# gpart does not follow links such as nvd0 -> nda0 (NVMe, FreeBSD 14 and later)
+	if [ -L "/dev/$disk" ]; then
+		_real=$(readlink "/dev/$disk")
+		_real=${_real##*/}
+		[ "$label" = "$disk" ] || _real="$_real=$label"
+		exerr "ERROR: $disk is only an alias of ${_real%%=*}, gpart does not accept it. Use: -p $_real\nThe disks were not changed."
+	fi
 done
 swap_partition_size=${swap_partition_size:-"0"}
 check_size
+if zpool list -H -o name 2>/dev/null | grep -qx "$poolname"; then
+	exerr "A pool named '$poolname' is already imported. Export or destroy it, or choose another name with -n.\nThe disks were not changed."
+fi
+# An old pool on the disks of this install is fine, it is going to be wiped.
+other_devices=$(other_disk_devices)
+if [ -n "$other_devices" ]; then
+	check_other_pools "\nThe disks were not changed." $other_devices
+fi
 if [ -n "$distdir" ]; then
 	[ -d "$distdir" ] || exerr "Distribution directory not found: $distdir"
 	# absolute path: the sets are unpacked after "cd $destdir"
@@ -434,17 +484,9 @@ for disk in $provider; do
 	gpart create -s gpt $disk >/dev/null
 done
 
-# The target disks are clean now, so a pool with our name that is still visible
-# lives on a disk outside of this install. It makes "zpool import $poolname"
-# ambiguous ("more than one matching pool") and the new system could mount the
-# wrong root, so stop before anything is created.
-if zpool list -H -o name 2>/dev/null | grep -qx "$poolname"; then
-	exerr "A pool named '$poolname' is already imported. Export or destroy it, or choose another name with -n."
-fi
-if zpool import 2>/dev/null | awk -v p="$poolname" '$1 == "pool:" && $2 == p { found = 1 } END { exit !found }'; then
-	zpool import 2>/dev/null
-	exerr "A pool named '$poolname' exists on a disk that is not part of this install (see above).\nClear it (zpool labelclear -f <partition>), add the disk with -p, or choose another name with -n."
-fi
+# Once more, now that the target disks are clean and every pool that is still
+# visible lives elsewhere: the check above looks only at plain disks.
+check_other_pools ""
 
 smallest_disk_size='0'
 echo "Checking disks for size:"
@@ -724,6 +766,18 @@ sshd_enable="YES"
 sshd_flags="-oPort=22 -oCompression=yes -oPermitRootLogin=yes -oPasswordAuthentication=yes -oUseDNS=no"
 dumpdev="AUTO"
 EOF
+
+if [ "$encryption_mode" = "native" ]; then
+	cat <<EOF >>$destdir/etc/rc.conf
+
+# $poolname/encrypted stays locked after a boot, the boot does not wait for the
+# passphrase. Set both to YES to be asked for it on the console (FreeBSD 15.x):
+# the boot, and ssh with it, then waits for the answer.
+zfskeys_enable="NO"
+zfskeys_prompt_enable="NO"
+
+EOF
+fi
 
 # apply DNS settings to target
 if [ -n "$nameserver" ]; then
