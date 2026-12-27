@@ -72,6 +72,18 @@ MfsBSD **НЕ** поддерживает IPv6.
 
             zfs load-key tank/encrypted && zfs mount tank/encrypted
 
+    - Это можно изменить на установленном сервере:
+        - Спрашивать пароль на консоли во время загрузки (FreeBSD 15.x, на 13.x и 14.x не действует). Загрузка, а с ней и ssh, будет ждать ответа:
+
+                sysrc zfskeys_enable=YES zfskeys_prompt_enable=YES
+
+        - Читать пароль из файла на отдельном носителе, например на флешке, которую `/etc/fstab` монтирует в `/keymedia` (опции `ro,failok`). Не храните этот файл на дисках сервера, иначе шифрование не имеет смысла:
+
+                zfs set keylocation=file:///keymedia/encrypted.key tank/encrypted
+                sysrc zfskeys_enable=YES
+
+          Без носителя сервер загрузится, а `/encrypted` останется заблокированным. Разблокировать вручную: `zfs load-key -L prompt tank/encrypted && zfs mount tank/encrypted`
+
     - Пока датасет заблокирован, пустой каталог `/encrypted` защищён от записи (флаг `schg`), чтобы туда ничего не попало в открытом виде.
 
 - `install_mfsbsd_iso.sh`

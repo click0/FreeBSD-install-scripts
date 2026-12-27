@@ -72,6 +72,18 @@ MfsBSD does **NOT** support IPv6.
 
             zfs load-key tank/encrypted && zfs mount tank/encrypted
 
+    - To change this on the installed server:
+        - Ask for the passphrase on the console during the boot (FreeBSD 15.x, ignored by 13.x and 14.x). The boot, and ssh with it, waits for the answer:
+
+                sysrc zfskeys_enable=YES zfskeys_prompt_enable=YES
+
+        - Read the passphrase from a file on a separate medium, for example a USB stick mounted at `/keymedia` by `/etc/fstab` (options `ro,failok`). Do not keep the file on the disks of the server, or the encryption is useless:
+
+                zfs set keylocation=file:///keymedia/encrypted.key tank/encrypted
+                sysrc zfskeys_enable=YES
+
+          Without the medium the server boots and `/encrypted` stays locked. To unlock it by hand: `zfs load-key -L prompt tank/encrypted && zfs mount tank/encrypted`
+
     - While the dataset is locked, the empty `/encrypted` directory is write-protected (`schg` flag), so nothing gets there in plain text.
 
 - `install_mfsbsd_iso.sh`
