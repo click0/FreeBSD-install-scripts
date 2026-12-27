@@ -424,6 +424,13 @@ other_disk_devices() {
 for disk in $provider; do
 	get_disk_labelname
 	[ -e "/dev/$disk" ] || exerr "ERROR: disk $disk does not exist"
+	# gpart does not follow links such as nvd0 -> nda0 (NVMe, FreeBSD 14 and later)
+	if [ -L "/dev/$disk" ]; then
+		_real=$(readlink "/dev/$disk")
+		_real=${_real##*/}
+		[ "$label" = "$disk" ] || _real="$_real=$label"
+		exerr "ERROR: $disk is only an alias of ${_real%%=*}, gpart does not accept it. Use: -p $_real\nThe disks were not changed."
+	fi
 done
 swap_partition_size=${swap_partition_size:-"0"}
 check_size
