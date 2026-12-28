@@ -57,7 +57,7 @@ MfsBSD does **NOT** support IPv6.
 
     Options:
     - `-f` - URL of the directory with `base.txz`, `kernel.txz` and `lib32.txz`. The default is FreeBSD 15.2-RELEASE. The script checks that the files are available before it touches the disks.
-    - `-B` - boot mode: `auto` (default), `bios`, `uefi` or `hybrid`. UEFI Secure Boot must be turned off: the FreeBSD boot loader is not signed. Disks with 4096-byte sectors (the second number of `diskinfo <disk>`) boot only through UEFI.
+    - `-B` - boot mode: `auto` (default), `bios`, `uefi` or `hybrid`. UEFI Secure Boot must be turned off: the FreeBSD boot loader is not signed. Disks with 4096-byte sectors (the second number of `diskinfo <disk>`) will most likely boot only through UEFI, the script warns about them.
     - `-x` - also install the debug sets (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
     - `-N` - DNS servers for the new system, separated by commas.
     - `-E native` - create an additional encrypted dataset `<zpoolname>/encrypted` (aes-256-gcm), mounted at `/encrypted`. Off by default.
