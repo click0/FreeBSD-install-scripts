@@ -95,6 +95,16 @@ MfsBSD does **NOT** support IPv6.
 
           Use `https`, with plain `http` the passphrase can be read on the way. Give the file only to the IP address of this server and keep the quotes around the URL. The script tries 30 times with a pause of 10 seconds and writes the result to `/var/log/messages`. Another dataset is set with `zfsnetkey_dataset`. To unlock by hand, use the usual command above.
 
+          The certificate of the key server can be self-signed. Create it on the key server, for an IP address in the URL write `IP:192.0.2.10` instead of `DNS:keys.example.com`:
+
+                openssl req -x509 -newkey rsa:2048 -nodes -days 3650 -subj "/CN=keys.example.com" -addext "subjectAltName=DNS:keys.example.com" -keyout key.pem -out cert.pem
+
+          Copy only `cert.pem` to this server as `/usr/local/etc/zfsnetkey.pem` (or the certificate of your own CA) and set:
+
+                sysrc zfsnetkey_ca_file="/usr/local/etc/zfsnetkey.pem"
+
+          Then no other certificate is accepted from the key server, and the rest of the system does not trust this one.
+
     - While the dataset is locked, the empty `/encrypted` directory is write-protected (`schg` flag), so nothing gets there in plain text.
 
 - `install_mfsbsd_iso.sh`

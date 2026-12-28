@@ -10,6 +10,8 @@
 #
 # zfsnetkey_enable="YES"
 # zfsnetkey_url="https://keys.example.com/server1"	# use https
+# zfsnetkey_ca_file="/usr/local/etc/zfsnetkey.pem"	# self-signed certificate or
+#				# own CA: the only one trusted for the key server
 # zfsnetkey_dataset="tank/encrypted"
 # zfsnetkey_tries="30"
 # zfsnetkey_pause="10"		# seconds between the tries
@@ -29,6 +31,10 @@ zfsnetkey_start()
 		warn "zfsnetkey_url is not set, $zfsnetkey_dataset stays locked"
 		return 1
 	fi
+	if [ -n "$zfsnetkey_ca_file" ] && [ ! -r "$zfsnetkey_ca_file" ]; then
+		warn "zfsnetkey_ca_file: can not read $zfsnetkey_ca_file, $zfsnetkey_dataset stays locked"
+		return 1
+	fi
 	echo "Unlocking $zfsnetkey_dataset in the background."
 	/usr/sbin/daemon -f /usr/sbin/service zfsnetkey unlock
 }
@@ -44,7 +50,8 @@ zfsnetkey_unlock()
 	while [ "$_try" -lt "$zfsnetkey_tries" ]; do
 		# "fetch -T" does not stop a server that sends one byte at a time
 		zfsnetkey_is_unlocked ||
-			timeout 20 fetch -T 10 -qo - "$zfsnetkey_url" 2>/dev/null |
+			timeout 20 fetch -T 10 ${zfsnetkey_ca_file:+"--ca-cert=$zfsnetkey_ca_file"} \
+				-qo - "$zfsnetkey_url" 2>/dev/null |
 			zfs load-key -L prompt "$zfsnetkey_dataset" >/dev/null 2>&1
 		if zfsnetkey_is_unlocked; then
 			zfs mount "$zfsnetkey_dataset" 2>/dev/null
