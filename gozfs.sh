@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.29
+# Current Version: 2.30
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -897,6 +897,14 @@ vfs.zfs.arc_max="200M"
 #
 EOF
 fi
+
+# Keep the ashift chosen with -a for vdevs and pools created later: a disk can
+# hide its 4K sectors, the default of ZFS is then 512 bytes.
+cat <<EOF >>$destdir/etc/sysctl.conf
+
+# smallest ashift for new vdevs and pools: 9 - 512 bytes, 12 - 4K, 13 - 8K
+vfs.zfs.min_auto_ashift=${min_auto_ashift_val}
+EOF
 
 # Options for tmux
 echo "set-option -g history-limit 300000" >>$destdir/root/.tmux.conf
