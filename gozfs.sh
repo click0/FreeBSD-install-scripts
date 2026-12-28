@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.32
+# Current Version: 2.33
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -351,7 +351,7 @@ check_size() {
 	case "$swap_partition_size" in
 		*.*) exerr "Invalid swap size: $swap_partition_size. Use a whole number, for example 1536m." ;;
 	esac
-	boot_warnings=""
+	final_warnings=""
 	if [ -n "$zfs_partition_size" ]; then
 		_zfs_partition_size=$(size_to_bytes "$zfs_partition_size" 1) \
 			|| exerr "Invalid ZFS partition size: $zfs_partition_size. Use for example 500m, 20g or 1t."
@@ -371,7 +371,7 @@ check_size() {
 			if [ -n "$_warn" ]; then
 				echo "$_warn"
 				# repeated at the end of the installation
-				boot_warnings="${boot_warnings}${_warn}\n"
+				final_warnings="${final_warnings}${_warn}\n"
 			fi
 		fi
 		# gpart counts a size without a suffix in sectors
@@ -954,9 +954,17 @@ cd /
 mount -t devfs devfs "$destdir/dev"
 
 # set localtime inside the new system
-if [ -d "$destdir/usr/share/zoneinfo" ] && [ -e "$destdir/usr/share/zoneinfo/$timezone" ]; then
+# tzdata older than 2022b (FreeBSD 13.0) knows Kyiv only by the old name
+if [ "$timezone" = "Europe/Kyiv" ] && [ ! -f "$destdir/usr/share/zoneinfo/$timezone" ]; then
+	timezone="Europe/Kiev"
+fi
+if [ -f "$destdir/usr/share/zoneinfo/$timezone" ]; then
 	chroot "$destdir" ln -sf "/usr/share/zoneinfo/$timezone" /etc/localtime \
 		|| echo "WARN: failed to set /etc/localtime"
+else
+	_warn="WARN: time zone $timezone not found, the new system uses UTC. Run tzsetup there to change it."
+	echo "$_warn"
+	final_warnings="${final_warnings}${_warn}\n"
 fi
 
 # hostname + mail aliases inside chroot
@@ -987,9 +995,9 @@ echo zpool status:
 zpool status
 echo
 echo "Please reboot the system from the harddisk(s), remove the FreeBSD media from you cdrom!"
-if [ -n "$boot_warnings" ]; then
+if [ -n "$final_warnings" ]; then
 	echo
-	printf '%b' "$boot_warnings"
+	printf '%b' "$final_warnings"
 fi
 if [ "$encryption_mode" = "native" ]; then
 	echo
