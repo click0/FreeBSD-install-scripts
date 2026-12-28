@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.30
+# Current Version: 2.31
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -351,6 +351,7 @@ check_size() {
 	case "$swap_partition_size" in
 		*.*) exerr "Invalid swap size: $swap_partition_size. Use a whole number, for example 1536m." ;;
 	esac
+	boot_warnings=""
 	if [ -n "$zfs_partition_size" ]; then
 		_zfs_partition_size=$(size_to_bytes "$zfs_partition_size" 1) \
 			|| exerr "Invalid ZFS partition size: $zfs_partition_size. Use for example 500m, 20g or 1t."
@@ -360,11 +361,18 @@ check_size() {
 		_sector=$(diskinfo "/dev/$disk" | awk '{print $2}')
 		_media=$(diskinfo "/dev/$disk" | awk '{print $3}')
 		[ -n "$_media" ] || exerr "ERROR: could not read the size of disk $disk"
-		# a BIOS reads only 512-byte sectors
-		if [ "$_sector" -gt 512 ] && [ "$boot_mode" = "bios" ]; then
-			exerr "ERROR: disk $disk has ${_sector}-byte sectors, a BIOS can not boot from it. Boot the server through UEFI and use -B uefi.\nThe disks were not changed."
-		elif [ "$_sector" -gt 512 ] && [ "$boot_mode" = "hybrid" ]; then
-			echo "WARN: disk $disk has ${_sector}-byte sectors, it will boot only through UEFI"
+		# /boot/pmbr counts in 512-byte sectors, UEFI does not use it
+		if [ "$_sector" -gt 512 ]; then
+			case "$boot_mode" in
+				bios) _warn="WARN: disk $disk has ${_sector}-byte sectors and will most likely not boot through BIOS. If so, boot the server through UEFI and install with -B uefi." ;;
+				hybrid) _warn="WARN: disk $disk has ${_sector}-byte sectors and will most likely boot only through UEFI." ;;
+				*) _warn="" ;;
+			esac
+			if [ -n "$_warn" ]; then
+				echo "$_warn"
+				# repeated at the end of the installation
+				boot_warnings="${boot_warnings}${_warn}\n"
+			fi
 		fi
 		# gpart counts a size without a suffix in sectors
 		_swap=$(size_to_bytes "$swap_partition_size" "$_sector") \
@@ -978,6 +986,10 @@ echo zpool status:
 zpool status
 echo
 echo "Please reboot the system from the harddisk(s), remove the FreeBSD media from you cdrom!"
+if [ -n "$boot_warnings" ]; then
+	echo
+	printf '%b' "$boot_warnings"
+fi
 if [ "$encryption_mode" = "native" ]; then
 	echo
 	echo "$poolname/encrypted stays locked after every boot. To unlock it, log in and run:"
