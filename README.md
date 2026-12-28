@@ -7,6 +7,7 @@ Here is a set of scripts intended for a guaranteed installation of the FreeBSD O
 - `install_mfsbsd_img_to_sda.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) .img _to a running_ Linux system on the first HDD (with non-guaranteed results)
 - `install_mfsbsd_iso.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) ISO _on a running_ Linux system
 - `mfsbsd_repack.sh` - script for repacking the MfsBSD image with the addition of network settings.
+- `zfsnetkey` - rc script that unlocks the encrypted dataset with a passphrase from the network. Optional, not installed by `gozfs.sh`.
 - `archive/` - directory with old source scripts.
 - `untested/` - directory with untested scripts.
 
@@ -83,6 +84,16 @@ MfsBSD does **NOT** support IPv6.
                 sysrc zfskeys_enable=YES
 
           Without the medium the server boots and `/encrypted` stays locked. To unlock it by hand: `zfs load-key -L prompt tank/encrypted && zfs mount tank/encrypted`
+
+        - Get the passphrase from a server in the network, with the `zfsnetkey` script from this repository. It works in the background: the boot and ssh do not wait, even if the key server does not answer:
+
+                mkdir -p /usr/local/etc/rc.d
+                fetch -o /usr/local/etc/rc.d/zfsnetkey https://raw.githubusercontent.com/click0/FreeBSD-install-scripts/master/zfsnetkey
+                chmod 555 /usr/local/etc/rc.d/zfsnetkey
+                sysrc zfsnetkey_enable="YES"
+                sysrc zfsnetkey_url="https://keys.example.com/server1"
+
+          Use `https`, with plain `http` the passphrase can be read on the way. Give the file only to the IP address of this server and keep the quotes around the URL. The script tries 30 times with a pause of 10 seconds and writes the result to `/var/log/messages`. Another dataset is set with `zfsnetkey_dataset`. To unlock by hand, use the usual command above.
 
     - While the dataset is locked, the empty `/encrypted` directory is write-protected (`schg` flag), so nothing gets there in plain text.
 

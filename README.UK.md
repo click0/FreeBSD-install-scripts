@@ -7,6 +7,7 @@
 - `install_mfsbsd_img_to_sda.sh` - скрипт для запису [MfsBSD](https://mfsbsd.vx.sk/) .img _на працюючу_ систему Linux на перший HDD (з негарантованим результатом)
 - `install_mfsbsd_iso.sh` - скрипт для запису [MfsBSD](https://mfsbsd.vx.sk/) ISO _на працюючу_ систему Linux
 - `mfsbsd_repack.sh` - скрипт для перепакування образу MfsBSD з додаванням мережевих налаштувань.
+- `zfsnetkey` - rc-скрипт, який розблоковує зашифрований датасет паролем із мережі. Необов'язковий, `gozfs.sh` його не встановлює.
 - `archive/` - директорія зі старими вихідними скриптами.
 - `untested/` - директорія з нетестованими скриптами.
 
@@ -83,6 +84,16 @@ MfsBSD **НЕ** підтримує IPv6.
                 sysrc zfskeys_enable=YES
 
           Без носія сервер завантажиться, а `/encrypted` лишиться заблокованим. Розблокувати вручну: `zfs load-key -L prompt tank/encrypted && zfs mount tank/encrypted`
+
+        - Брати пароль із сервера в мережі скриптом `zfsnetkey` з цього репозиторію. Він працює у фоні: завантаження і ssh не чекають, навіть якщо сервер ключа не відповідає:
+
+                mkdir -p /usr/local/etc/rc.d
+                fetch -o /usr/local/etc/rc.d/zfsnetkey https://raw.githubusercontent.com/click0/FreeBSD-install-scripts/master/zfsnetkey
+                chmod 555 /usr/local/etc/rc.d/zfsnetkey
+                sysrc zfsnetkey_enable="YES"
+                sysrc zfsnetkey_url="https://keys.example.com/server1"
+
+          Використовуйте `https`, бо через `http` пароль можна перехопити дорогою. Віддавайте файл лише на IP-адресу цього сервера й не прибирайте лапки навколо URL. Скрипт робить 30 спроб із паузою 10 секунд і пише результат у `/var/log/messages`. Інший датасет задає `zfsnetkey_dataset`. Розблокувати вручну можна звичайною командою, наведеною вище.
 
     - Поки датасет заблокований, порожній каталог `/encrypted` захищений від запису (прапорець `schg`), щоб туди нічого не потрапило у відкритому вигляді.
 
