@@ -1,6 +1,6 @@
 #!/bin/sh
 
-# Current Version: 2.31
+# Current Version: 2.32
 
 # original script by Philipp Wuensche at http://anonsvn.h3q.com/s/gpt-zfsroot.sh
 # This script is considered beer ware (http://en.wikipedia.org/wiki/Beerware)
@@ -917,14 +917,15 @@ EOF
 # Options for tmux
 echo "set-option -g history-limit 300000" >>$destdir/root/.tmux.conf
 
-# Install bootcode
+# Install bootcode of the new system, not of the running one: an older gptzfsboot
+# can not read the pool any more after "zpool upgrade" in the new system.
 if [ "$boot_mode" = "bios" ] || [ "$boot_mode" = "hybrid" ]; then
 	echo
 	echo "Installing BIOS bootcode on disks: "
 	for disk in $provider; do
 		get_disk_labelname
 		echo " ->  ${disk}"
-		gpart bootcode -b /boot/pmbr -p /boot/gptzfsboot -i 1 $disk
+		gpart bootcode -b "$destdir/boot/pmbr" -p "$destdir/boot/gptzfsboot" -i 1 $disk
 	done
 fi
 
