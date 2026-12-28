@@ -32,7 +32,7 @@ zfsnetkey_start()
 		return 1
 	fi
 	if [ -n "$zfsnetkey_ca_file" ] && [ ! -r "$zfsnetkey_ca_file" ]; then
-		warn "can not read $zfsnetkey_ca_file, $zfsnetkey_dataset stays locked"
+		warn "zfsnetkey_ca_file: can not read $zfsnetkey_ca_file, $zfsnetkey_dataset stays locked"
 		return 1
 	fi
 	echo "Unlocking $zfsnetkey_dataset in the background."
