@@ -105,6 +105,12 @@ MfsBSD does **NOT** support IPv6.
 
           Then no other certificate is accepted from the key server, and the rest of the system does not trust this one.
 
+          If the certificate in this file has expired or expires in less than 30 days, the script writes a warning to `/var/log/messages` when it starts: during the boot or after `service zfsnetkey start`. With an own CA it checks only the certificate of the CA, not the one of the key server.
+
+          To replace the certificate without a break, first add the new one to the old one on this server, then switch the key server to the new one. Remove the old one from the file later:
+
+                cat new.pem >> /usr/local/etc/zfsnetkey.pem
+
     - While the dataset is locked, the empty `/encrypted` directory is write-protected (`schg` flag), so nothing gets there in plain text.
 
 - `install_mfsbsd_iso.sh`

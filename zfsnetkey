@@ -25,15 +25,43 @@ stop_cmd=":"
 extra_commands="unlock"
 unlock_cmd="zfsnetkey_unlock"
 
+# Succeed if a certificate in the file is valid for $1 more seconds. The file can
+# hold the old and the new one, "openssl x509" alone reads only the first.
+zfsnetkey_ca_valid()
+{
+	_pem=""
+	while read -r _line || [ -n "$_line" ]; do
+		_pem="$_pem$_line
+"
+		case "$_line" in
+		*"END CERTIFICATE"*)
+			printf '%s' "$_pem" |
+				openssl x509 -noout -checkend "$1" >/dev/null 2>&1 &&
+				return 0
+			_pem=""
+			;;
+		esac
+	done < "$zfsnetkey_ca_file"
+	return 1
+}
+
 zfsnetkey_start()
 {
 	if [ -z "$zfsnetkey_url" ]; then
 		warn "zfsnetkey_url is not set, $zfsnetkey_dataset stays locked"
 		return 1
 	fi
-	if [ -n "$zfsnetkey_ca_file" ] && [ ! -r "$zfsnetkey_ca_file" ]; then
-		warn "zfsnetkey_ca_file: can not read $zfsnetkey_ca_file, $zfsnetkey_dataset stays locked"
-		return 1
+	if [ -n "$zfsnetkey_ca_file" ]; then
+		if [ ! -r "$zfsnetkey_ca_file" ]; then
+			warn "zfsnetkey_ca_file: can not read $zfsnetkey_ca_file, $zfsnetkey_dataset stays locked"
+			return 1
+		fi
+		# only warn: the clock can be wrong until ntpd corrects it
+		if ! zfsnetkey_ca_valid 0; then
+			warn "zfsnetkey_ca_file: the certificate in $zfsnetkey_ca_file has expired or is damaged"
+		elif ! zfsnetkey_ca_valid 2592000; then
+			warn "zfsnetkey_ca_file: the certificate in $zfsnetkey_ca_file expires in less than 30 days"
+		fi
 	fi
 	echo "Unlocking $zfsnetkey_dataset in the background."
 	/usr/sbin/daemon -f /usr/sbin/service zfsnetkey unlock
