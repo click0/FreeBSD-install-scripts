@@ -1,0 +1,67 @@
+#!/bin/sh
+#
+# PROVIDE: zfsnetkey
+# REQUIRE: NETWORKING syslogd
+#
+# Unlock an encrypted ZFS dataset with a passphrase from the network. Works in
+# the background: the boot does not wait for the key server. Off by default.
+#
+# Copy to /usr/local/etc/rc.d/zfsnetkey, make it executable and add to rc.conf:
+#
+# zfsnetkey_enable="YES"
+# zfsnetkey_url="https://keys.example.com/server1"	# use https
+# zfsnetkey_dataset="tank/encrypted"
+# zfsnetkey_tries="30"
+# zfsnetkey_pause="10"		# seconds between the tries
+
+. /etc/rc.subr
+
+name="zfsnetkey"
+rcvar="zfsnetkey_enable"
+start_cmd="zfsnetkey_start"
+stop_cmd=":"
+extra_commands="unlock"
+unlock_cmd="zfsnetkey_unlock"
+
+zfsnetkey_start()
+{
+	if [ -z "$zfsnetkey_url" ]; then
+		warn "zfsnetkey_url is not set, $zfsnetkey_dataset stays locked"
+		return 1
+	fi
+	echo "Unlocking $zfsnetkey_dataset in the background."
+	/usr/sbin/daemon -f /usr/sbin/service zfsnetkey unlock
+}
+
+zfsnetkey_is_unlocked()
+{
+	[ "$(zfs get -Ho value keystatus "$zfsnetkey_dataset")" = "available" ]
+}
+
+zfsnetkey_unlock()
+{
+	_try=0
+	while [ "$_try" -lt "$zfsnetkey_tries" ]; do
+		# "fetch -T" does not stop a server that sends one byte at a time
+		zfsnetkey_is_unlocked ||
+			timeout 20 fetch -T 10 -qo - "$zfsnetkey_url" 2>/dev/null |
+			zfs load-key -L prompt "$zfsnetkey_dataset" >/dev/null 2>&1
+		if zfsnetkey_is_unlocked; then
+			zfs mount "$zfsnetkey_dataset" 2>/dev/null
+			logger -t zfsnetkey "$zfsnetkey_dataset is unlocked"
+			return 0
+		fi
+		_try=$((_try + 1))
+		sleep "$zfsnetkey_pause"
+	done
+	# do not log the URL, it can contain a secret
+	logger -t zfsnetkey "no valid key received, $zfsnetkey_dataset stays locked"
+	return 1
+}
+
+load_rc_config $name
+: ${zfsnetkey_enable:="NO"}
+: ${zfsnetkey_dataset:="tank/encrypted"}
+: ${zfsnetkey_tries:="30"}
+: ${zfsnetkey_pause:="10"}
+run_rc_command "$1"
