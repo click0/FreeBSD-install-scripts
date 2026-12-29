@@ -52,17 +52,23 @@ MfsBSD does **NOT** support IPv6.
     # sh gozfs.sh -p <geom_provider> -s <swap_partition_size> -S <zfs_partition_size> -n <zpoolname> -f <ftphost>
     [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -o <offset_end_disk> -a <ashift_disk> -B <boot_mode>
     -E <encryption_mode> -e <passphrase_file> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
-    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
+    -w <swap_mode> -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
     [ -g <gateway> [-i <iface>] -I <IP_address/mask> -N <dns1,dns2,...> ]
     ```
 
     Options:
     - `-f` - URL of the directory with `base.txz`, `kernel.txz` and `lib32.txz`. The default is FreeBSD 15.2-RELEASE. The script checks that the files are available before it touches the disks.
     - `-B` - boot mode: `auto` (default), `bios`, `uefi` or `hybrid`. UEFI Secure Boot must be turned off: the FreeBSD boot loader is not signed. Disks with 4096-byte sectors (the second number of `diskinfo <disk>`) will most likely boot only through UEFI, the script warns about them.
+    - `-m` - pool type: `stripe` (one disk, or several without redundancy), `mirror`, `raidz` (at least three disks) or `raid10` (an even number of disks, at least four). Without `-m`, one disk is a `stripe`, four disks are a `raid10`, any other number is one mirror with the capacity of a single disk.
+    - `-w` - swap mode: `plain` (default) or `mirror`. With `plain` every disk has its own swap of the size `-s`: if a disk with used swap dies, the server can stop working even though the pool survives. With `mirror` there is one swap of the size `-s`, mirrored over all disks (`/dev/mirror/swap`), and the server keeps working.
     - `-x` - also install the debug sets (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
     - `-N` - DNS servers for the new system, separated by commas.
     - `-E native` - create an additional encrypted dataset `<zpoolname>/encrypted` (aes-256-gcm), mounted at `/encrypted`. Off by default.
     - `-e` - file with the encryption passphrase in its first line (8-512 bytes). Without `-e`, the passphrase is taken from the `ZFS_ENCRYPT_PASSPHRASE` environment variable or asked for on the terminal.
+
+    Example with a mirrored swap:
+
+        sh gozfs.sh -p ada0 -p ada1 -s4G -n tank -m mirror -w mirror
 
     Encryption example:
 
@@ -112,6 +118,38 @@ MfsBSD does **NOT** support IPv6.
                 cat new.pem >> /usr/local/etc/zfsnetkey.pem
 
     - While the dataset is locked, the empty `/encrypted` directory is write-protected (`schg` flag), so nothing gets there in plain text.
+
+    Replacing a failed disk in a `mirror`, `raidz` or `raid10` pool. In this example `ada0` is the new empty disk, not smaller than the old one, and `ada1` is a working disk. Check the names with `zpool status` and `gpart show -l` first: **the first command erases `ada0`**.
+
+    - If the server does not boot with the new empty disk, choose a working disk in the boot order of the BIOS.
+    - Copy the partitions and set the labels of the old disk. `gpart show -l` prints the partition numbers and labels of the working disk: here 2 is swap and 3 is ZFS, with `-B hybrid` they are 3 and 4:
+
+            gpart backup ada1 | gpart restore -F ada0
+            gpart show -l ada1
+            gpart modify -i 2 -l swap-ada0 ada0
+            gpart modify -i 3 -l system-ada0 ada0
+
+    - Install the boot loader. For BIOS:
+
+            gpart bootcode -b /boot/pmbr -p /boot/gptzfsboot -i 1 ada0
+
+      For UEFI (with `-B hybrid` run the BIOS command too, and use `ada1p2` and `ada0p2` here):
+
+            dd if=/dev/ada1p1 of=/dev/ada0p1 bs=1m
+
+    - Return the disk to the pool, the data is copied in the background:
+
+            zpool replace tank gpt/system-ada0
+            zpool status tank
+
+    - Turn on the swap. With `-w plain`:
+
+            swapon /dev/gpt/swap-ada0
+
+      With `-w mirror`:
+
+            gmirror forget swap
+            gmirror insert swap /dev/gpt/swap-ada0
 
 - `install_mfsbsd_iso.sh`
 
