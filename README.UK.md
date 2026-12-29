@@ -52,17 +52,23 @@ MfsBSD **НЕ** підтримує IPv6.
     # sh gozfs.sh -p <geom_provider> -s <swap_partition_size> -S <zfs_partition_size> -n <zpoolname> -f <ftphost>
     [ -m <zpool-raidmode> -d <distribution_dir> -D <destination_dir> -o <offset_end_disk> -a <ashift_disk> -B <boot_mode>
     -E <encryption_mode> -e <passphrase_file> -P <new_password> -t <timezone> -k <url_ssh_key_file> -K <url_ssh_key_dir>
-    -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
+    -w <swap_mode> -z <file_zfs_skeleton> -Z <url_file_zfs_skeleton> -x ]
     [ -g <gateway> [-i <iface>] -I <IP_address/mask> -N <dns1,dns2,...> ]
     ```
 
     Опції:
     - `-f` - URL каталогу з `base.txz`, `kernel.txz` та `lib32.txz`. За замовчуванням - FreeBSD 15.2-RELEASE. Скрипт перевіряє доступність файлів до того, як чіпати диски.
     - `-B` - режим завантаження: `auto` (за замовчуванням), `bios`, `uefi` або `hybrid`. UEFI Secure Boot треба вимкнути: завантажувач FreeBSD не підписаний. Диски з секторами 4096 байтів (друге число у `diskinfo <диск>`) найімовірніше завантажаться лише через UEFI, скрипт про це попереджає.
+    - `-m` - тип пулу: `stripe` (один диск або кілька без надлишковості), `mirror`, `raidz` (щонайменше три диски) або `raid10` (парна кількість дисків, щонайменше чотири). Без `-m` один диск стає `stripe`, чотири диски - `raid10`, будь-яка інша кількість - одним дзеркалом з місткістю одного диска.
+    - `-w` - режим swap: `plain` (за замовчуванням) або `mirror`. З `plain` кожен диск має власний swap розміром `-s`: якщо помре диск, на якому swap зайнятий, сервер може перестати працювати, хоча пул уцілів. З `mirror` swap один, розміром `-s`, він дзеркалиться на всі диски (`/dev/mirror/swap`), і сервер працює далі.
     - `-x` - встановити також налагоджувальні набори (`base-dbg`, `lib32-dbg`, `kernel-dbg`).
     - `-N` - DNS-сервери для нової системи, через кому.
     - `-E native` - створити додатковий зашифрований датасет `<zpoolname>/encrypted` (aes-256-gcm) з точкою монтування `/encrypted`. За замовчуванням вимкнено.
     - `-e` - файл з паролем шифрування у першому рядку (8-512 байт). Без `-e` пароль береться зі змінної середовища `ZFS_ENCRYPT_PASSPHRASE` або запитується в терміналі.
+
+    Приклад із дзеркальним swap:
+
+        sh gozfs.sh -p ada0 -p ada1 -s4G -n tank -m mirror -w mirror
 
     Приклад із шифруванням:
 
@@ -112,6 +118,38 @@ MfsBSD **НЕ** підтримує IPv6.
                 cat new.pem >> /usr/local/etc/zfsnetkey.pem
 
     - Поки датасет заблокований, порожній каталог `/encrypted` захищений від запису (прапорець `schg`), щоб туди нічого не потрапило у відкритому вигляді.
+
+    Заміна диска, що вийшов з ладу, у пулі `mirror`, `raidz` або `raid10`. У прикладі `ada0` - новий порожній диск, не менший за старий, а `ada1` - справний диск. Спершу перевірте назви командами `zpool status` і `gpart show -l`: **перша команда стирає `ada0`**.
+
+    - Якщо сервер не завантажується з новим порожнім диском, виберіть у порядку завантаження BIOS справний диск.
+    - Скопіюйте розділи й задайте мітки старого диска. `gpart show -l` показує номери розділів і мітки справного диска: тут 2 - swap, 3 - ZFS, а з `-B hybrid` це 3 і 4:
+
+            gpart backup ada1 | gpart restore -F ada0
+            gpart show -l ada1
+            gpart modify -i 2 -l swap-ada0 ada0
+            gpart modify -i 3 -l system-ada0 ada0
+
+    - Встановіть завантажувач. Для BIOS:
+
+            gpart bootcode -b /boot/pmbr -p /boot/gptzfsboot -i 1 ada0
+
+      Для UEFI (з `-B hybrid` виконайте й команду для BIOS, а тут вкажіть `ada1p2` і `ada0p2`):
+
+            dd if=/dev/ada1p1 of=/dev/ada0p1 bs=1m
+
+    - Поверніть диск у пул, дані копіюються у фоні:
+
+            zpool replace tank gpt/system-ada0
+            zpool status tank
+
+    - Увімкніть swap. З `-w plain`:
+
+            swapon /dev/gpt/swap-ada0
+
+      З `-w mirror`:
+
+            gmirror forget swap
+            gmirror insert swap /dev/gpt/swap-ada0
 
 - `install_mfsbsd_iso.sh`
 
