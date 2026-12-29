@@ -151,6 +151,25 @@ MfsBSD does **NOT** support IPv6.
             gmirror forget swap
             gmirror insert swap /dev/gpt/swap-ada0
 
+    Moving an installed server from `-w plain` to `-w mirror`, without a reinstall or a reboot. In this example the server has two disks, `ada0` and `ada1`. `swapinfo` shows the swap partitions of your server, list all of them in the first command. The size of the swap becomes the size of one partition, not the sum of all.
+
+    - Turn off the swap and create the mirror. Everything that is in the swap must fit into the free memory. If the command prints an error, turn the swap on again with `swapon -a` and **do not go on**:
+
+            swapoff -a && kldload -n geom_mirror && gmirror label -F -b prefer swap /dev/gpt/swap-ada0 /dev/gpt/swap-ada1
+
+    - Load the mirror during the boot, replace the swap in `/etc/fstab` (the old file is kept as `/etc/fstab.bak`), turn on the new swap and use it for crash dumps:
+
+            sysrc -f /boot/loader.conf geom_mirror_load="YES"
+            sed -i .bak '/gpt\/swap-/d' /etc/fstab
+            echo '/dev/mirror/swap none swap sw 0 0' >> /etc/fstab
+            swapon -a
+            service dumpon restart
+
+    - Check the result: the mirror must be `COMPLETE`, and `/dev/mirror/swap` the only swap:
+
+            gmirror status swap
+            swapinfo
+
 - `install_mfsbsd_iso.sh`
 
         sh install_mfsbsd_iso.sh 
