@@ -199,6 +199,8 @@ make_iso_bootable() {
 	# Usage: make_iso_bootable /path/to/iso
 	if [ "$(head -c 32768 "$1" | tr -d '\000' | wc -c)" -gt 0 ]; then
 		echo "The ISO has its own boot code for a disk, it is left as it is"
+		# an ISO is a multiple of 2 kB, the rest of the script needs 4 kB
+		truncate -s $((($(wc -c <"$1") + 4095) / 4096 * 4096)) "$1"
 		return 0
 	fi
 
@@ -216,7 +218,7 @@ make_iso_bootable() {
 		exit_error "This ISO cannot start under UEFI, and the server uses UEFI. Nothing was changed."
 	fi
 
-	boot_code >boot.code
+	boot_code >boot.code 2>/dev/null || true
 	if [ "$(sha256sum <boot.code | cut -d ' ' -f 1)" != "${BOOT_CODE_SUM}" ]; then
 		exit_error "The boot code in this script is damaged, download the script again. Nothing was changed."
 	fi
