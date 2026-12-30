@@ -223,7 +223,7 @@ first_disk() {
 	FIRST_BY="the disk list of the BIOS"
 	DISK=$(edd_first_disk "$@")
 	[ -z "${DISK}" ] || return 0
-	FIRST_BY="the order of the controllers and ports: this firmware does not tell its own order"
+	FIRST_BY="the order of the controllers and ports: the firmware does not name its first disk"
 	DISK=$(for _n in "$@"; do
 		echo "$(readlink -f "/sys/block/$(echo "${_n}" | tr '/' '!')") ${_n}"
 	done | sort -V | awk 'NR == 1 { print $NF }')
@@ -308,20 +308,28 @@ prepare_peers() {
 	done
 }
 
+arrays_of_disk() {
+	# Print the running arrays that DISK belongs to
+	for _a in $(md_arrays | awk -v d="${DISK}" '{ for (i = 2; i <= NF; i++) if ($i == d) { print $1; next } }'); do
+		[ ! -d "/sys/block/${_a}/md" ] || echo "${_a}"
+	done
+}
+
+can_leave() {
+	# Can array $1 go on without one of its disks? Not if it is not complete or
+	# is being synchronized. RAID 0 never can, it has none of these files.
+	[ "$(cat "/sys/block/$1/md/degraded" "/sys/block/$1/md/sync_action" 2>/dev/null | tr '\n' ' ')" = "0 idle " ]
+}
+
 leave_raid() {
 	# Take DISK out of its arrays. Linux goes on from the other disks, and the
 	# kernel does not write to this one any more.
 	[ -n "${RAID_PEERS}" ] || return 0
 	_stay=""
-	for _a in $(md_arrays | awk -v d="${DISK}" '{ for (i = 2; i <= NF; i++) if ($i == d) { print $1; next } }'); do
-		_md="/sys/block/${_a}/md"
-		[ -d "${_md}" ] || continue
-		for _s in "${_md}"/dev-*; do
+	for _a in $(arrays_of_disk); do
+		for _s in "/sys/block/${_a}/md"/dev-*; do
 			disks_below "${_s##*/dev-}" | grep -qx "${DISK}" || continue
-			# an array that is not complete, or is being synchronized, may need
-			# this disk; RAID 0 needs it always and has none of these files
-			if [ "$(cat "${_md}/degraded" "${_md}/sync_action" 2>/dev/null | tr '\n' ' ')" = "0 idle " ] &&
-				echo faulty 2>/dev/null >"${_s}/state"; then
+			if can_leave "${_a}" && echo faulty 2>/dev/null >"${_s}/state"; then
 				_i=0
 				while [ -e "${_s}" ] && [ "${_i}" -lt 20 ]; do
 					echo remove 2>/dev/null >"${_s}/state" || sleep 0.5
@@ -334,6 +342,22 @@ leave_raid() {
 	[ -z "${_stay}" ] || echo "${DISK} stays in${_stay}: the array needs it"
 }
 
+efi_partitions() {
+	# Print the EFI partitions of disk $1
+	for _p in "/sys/block/$1"/*/partition; do
+		[ -e "${_p}" ] || continue
+		_num=$(cat "${_p}")
+		_p="${_p%/partition}"
+		_p="${_p##*/}"
+		# lsblk takes the type from udev, which may not work in a rescue system
+		_type=$(lsblk -dnro PARTTYPE "/dev/${_p}" 2>/dev/null || true)
+		[ -n "${_type}" ] || _type=$(sfdisk --part-type "/dev/$1" "${_num}" 2>/dev/null || true)
+		case "$(echo "${_type}" | tr 'A-F' 'a-f')" in
+		c12a7328-f81f-11d2-ba4b-00a0c93ec93b | 0xef | ef) echo "${_p}" ;;
+		esac
+	done
+}
+
 put_efi_peers() {
 	# UEFI: put the boot program into the EFI partitions of the other disks, in
 	# the place of GRUB. The old loader stays there as linux.efi: it is started
@@ -342,8 +366,7 @@ put_efi_peers() {
 	mkdir -p esp
 	_done=""
 	for _n in ${RAID_PEERS}; do
-		_parts=$(lsblk -nro NAME,PARTTYPE "/dev/${_n}" 2>/dev/null |
-			awk 'tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" || $2 == "0xef" { print $1 }' | sort -u)
+		_parts=$(efi_partitions "${_n}")
 		[ -n "${_parts}" ] || echo "${_n} has no EFI partition, UEFI cannot start from it"
 		for _p in ${_parts}; do
 			# an EFI partition on RAID 1: the filesystem is on the array
@@ -696,9 +719,15 @@ stop_writes() {
 			blockdev --setro "${_dev}" || true
 		fi
 	done
-	# software RAID writes its state a moment later, and its bitmap up to three
-	# times every 5 seconds
-	if [ -n "$(raid_disks_with "${DISK}")" ]; then sleep 16; else sleep 2; fi
+	sleep 2
+	# If the disk could not leave its array, the array writes its state a moment
+	# later, and its bitmap up to three times every 5 seconds
+	for _h in "${SYS_DISK}"/holders/md* "${SYS_DISK}"/*/holders/md*; do
+		if [ -e "${_h}" ]; then
+			sleep 14
+			break
+		fi
+	done
 }
 
 # The boot code of FreeBSD 15.2 for make_iso_bootable: /boot/pmbr (440 bytes) and
@@ -969,8 +998,12 @@ fi
 echo
 echo "ALL DATA ON ${DISK} WILL BE LOST, and the server will restart at once."
 if [ -n "${RAID_PEERS}" ]; then
-	echo "The software RAID goes on without ${DISK}. The other disks (${RAID_PEERS}) keep their data,"
-	echo "but they will start the system on ${DISK} instead of the old Linux."
+	echo "The other disks of the software RAID (${RAID_PEERS}) stay as they are, but they"
+	echo "will start the system on ${DISK} instead of the old Linux."
+	for _a in $(arrays_of_disk); do
+		can_leave "${_a}" ||
+			echo "WARNING: ${_a} cannot go on without ${DISK} now: its data will be lost on the other disks too." >&2
+	done
 fi
 if [ "${ASSUME_YES}" = "0" ]; then
 	printf 'Type the name of the disk (%s) to go on: ' "${DISK}"
