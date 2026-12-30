@@ -760,6 +760,13 @@ EOF
 	for _mod in ${RELOCATOR_FIX} ${BSD_FIX}; do
 		printf '\t\tinsmod ($mfsbsd_dev)%s\n' "$(grub_rel_path "${_mod}")" >>"${GRUB_TEMP}"
 	done
+	if [ "${BOOT_MODE}" = "uefi" ]; then
+		# The tpm module of a signed GRUB reads every file it opens into the
+		# memory of GRUB as a whole: first the ISO, then mfsroot.gz, and there
+		# is no room for both ("out of memory", ISO of 366 MB). A GRUB without
+		# this module shows an error, waits 10 seconds and goes on.
+		printf '\t\trmmod tpm\n' >>"${GRUB_TEMP}"
+	fi
 	cat << EOF >>"${GRUB_TEMP}"
 		set isofile="(\$mfsbsd_dev)${_iso_rel}"
 		loopback loop \$isofile

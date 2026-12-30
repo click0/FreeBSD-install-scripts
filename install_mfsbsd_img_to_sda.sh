@@ -331,7 +331,11 @@ copy_tools() {
 
 		# the md5 sum of as many bytes of file or disk $1 as the image has
 		sum() {
-			run dd if="$1" bs=4096 count="${IMG_BLOCKS}" $2 2>/dev/null | run md5sum | {
+			_mb=$((IMG_BLOCKS / 256))
+			{
+				run dd if="$1" bs=1M count="${_mb}" $2 2>/dev/null
+				run dd if="$1" bs=4096 skip="$((_mb * 256))" count="$((IMG_BLOCKS % 256))" $2 2>/dev/null
+			} | run md5sum | {
 				read -r _sum _rest
 				echo "${_sum}"
 			}
