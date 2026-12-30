@@ -791,10 +791,18 @@ EOF
 
 	emit_mfsbsd_net "${GRUB_TEMP}" "${_grub_prefix}"
 
-	# The last command must fail if MfsBSD cannot be loaded: GRUB of RHEL 9
-	# falls back to Linux only when the entry itself ends with an error, and
-	# "set" is always a success. GRUB reads the variables later, at the start.
-	printf '\t\tkfreebsd_module (loop)/mfsroot.gz type=mfs_root\n' >>"${GRUB_TEMP}"
+	# Without the memory disk (damaged ISO, not enough memory in GRUB) the kernel
+	# must not start: it would wait on the console for a root filesystem, but
+	# GRUB boots whatever is loaded at the end of an entry. "kfreebsd" without
+	# a file unloads the kernel and fails. The entry must end with an error:
+	# only then GRUB of RHEL 9 falls back to Linux.
+	cat << 'EOF' >>"${GRUB_TEMP}"
+		if kfreebsd_module (loop)/mfsroot.gz type=mfs_root; then
+			set mfsbsd_loaded=1
+		else
+			kfreebsd
+		fi
+EOF
 
 	{
 		printf '\t}\n\n'
