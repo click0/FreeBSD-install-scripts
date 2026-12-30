@@ -4,7 +4,7 @@ Here is a set of scripts intended for a guaranteed installation of the FreeBSD O
 ### Set composition
 ***
 - `gozfs.sh` - script to install FreeBSD on ZFS. Block size is selected via `-a` (`512b`, `4k` (default) or `8k`).
-- `install_mfsbsd_img_to_sda.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) .img over a whole disk of a running Linux system: for a rescue Linux and for systems without GRUB. **It erases the disk**
+- `install_mfsbsd_img_to_sda.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) .img or .iso over a whole disk of a running Linux system: for a rescue Linux and for systems without GRUB. **It erases the disk**
 - `install_mfsbsd_iso.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) ISO _on a running_ Linux system
 - `mfsbsd_repack.sh` - script for repacking the MfsBSD image with the addition of network settings.
 - `zfsnetkey` - rc script that unlocks the encrypted dataset with a passphrase from the network. Optional, not installed by `gozfs.sh`.
@@ -178,9 +178,10 @@ By itself MfsBSD sets up only IPv4 with DHCP. `install_mfsbsd_iso.sh` and `insta
         sh install_mfsbsd_iso.sh -m https://mfsbsd.vx.sk/files/iso/12/amd64/mfsbsd-12.2-RELEASE-amd64.iso -a 00eba73ac3a2940b533f2348da88d524 -p 'my_new_pass'
     Full syntax:
     ```
-    # sh install_mfsbsd_iso.sh [-DhSUv] [-m url_iso -a md5_iso] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
+    # sh install_mfsbsd_iso.sh [-DhSUv] [-m url_iso -a checksum] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
     ```
 
+    - `-a` is the checksum of the ISO, md5 or sha256. It is not needed for the standard images.
     - The network settings are taken from the running Linux. Check the table that the script prints before you reboot.
     - MfsBSD is started once: the reboot after that returns to Linux. To cancel the start before the reboot (on RHEL-like systems `grub2-editenv` and `/boot/grub2/grubenv`):
 
@@ -196,12 +197,13 @@ By itself MfsBSD sets up only IPv4 with DHCP. `install_mfsbsd_iso.sh` and `insta
         sh install_mfsbsd_img_to_sda.sh -d sda -p 'my_new_pass'
     Full syntax:
     ```
-    # sh install_mfsbsd_img_to_sda.sh [-DhkSvy] [-d disk] [-m url_img -a md5_img] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
+    # sh install_mfsbsd_img_to_sda.sh [-DhkSvy] [-d disk] [-m url_img -a checksum] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
     ```
     - **Everything on the disk is lost.** The script shows the disk and asks to type its name, `-y` turns the question off. Then it writes the image, compares the disk with it and restarts the server at once.
     - `-d` can be left out if the server has only one disk. If there are several, choose the disk the server starts from.
     - The second file is needed in the same directory: the scripts share the functions.
-    - The network settings and the password are written into the image. Your own image with ready settings is written as it is with `-k`.
+    - The network settings and the password are written into the image. `-k` keeps the ready settings of your own image.
+    - `-m` takes both `.img` and `.iso`. An ISO starts only from a CD, so the script adds the boot code for a disk to it, for BIOS and UEFI, as FreeBSD does in its own ISO images. The whole image must fit into the memory of the server.
     - MfsBSD stays on the disk and starts after every reboot, until you install FreeBSD with `gozfs.sh`.
     - UEFI: Secure Boot must be off. Disks with 4096-byte sectors are not supported.
 

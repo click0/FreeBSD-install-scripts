@@ -5,7 +5,7 @@
 # https://support.od.ua
 # 2022-2026
 
-# Writes the raw MfsBSD image over a whole disk of a running Linux.
+# Writes the MfsBSD image (.img or .iso) over a whole disk of a running Linux.
 # Meant for systems without GRUB, such as the rescue system of a hosting
 # provider; where GRUB is there, install_mfsbsd_iso.sh is the safer way.
 #
@@ -25,7 +25,7 @@ MFSBSD_FUNCTIONS_ONLY=1
 # shellcheck source=install_mfsbsd_iso.sh
 . "${LIB}"
 
-version_script="2.0"
+version_script="2.1"
 
 URL_IMG="https://mfsbsd.vx.sk/files/images/14/amd64/mfsbsd-14.2-RELEASE-amd64.img"
 DISK=""
@@ -35,12 +35,12 @@ RAM_DIR=""
 
 usage_img() {
 	cat <<-EOF_USAGE
-		Usage: $0 [-DhkSvy] [-d disk] [-m url_img -a md5_img] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
+		Usage: $0 [-DhkSvy] [-d disk] [-m url_img -a checksum] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
 
-		Writes the raw MfsBSD image to a disk and restarts the server from it.
+		Writes the MfsBSD image to a disk and restarts the server from it.
 		EVERYTHING ON THE DISK IS LOST.
 
-		  -a :  Md5 checksum of the image. Known for the standard images.
+		  -a :  Checksum of the image: md5 or sha256. Known for the standard ones.
 		  -d :  Disk to write to (sda, vda, nvme0n1, /dev/disk/by-id/...).
 		        Can be left out if there is only one disk.
 		  -D :  Force DHCP/SLAAC for both IPv4 and IPv6 (override auto-detection).
@@ -53,7 +53,7 @@ usage_img() {
 		        for a gateway outside the subnet (/32).
 		  -k :  Keep the settings that are in the image (your own image, for
 		        example from mfsbsd_repack.sh). Not with -D, -H, -i, -I, -p, -S.
-		  -m :  URL of the image. The default is
+		  -m :  URL of the image, .img or .iso. The default is
 		        ${URL_IMG}
 		  -p :  Password of root in MfsBSD. By default, it is 'mfsroot', and ssh
 		        is open to everybody.
@@ -129,10 +129,151 @@ choose_disk() {
 	fi
 }
 
+le() {
+	# Print number $1 as $2 bytes, the lowest one first
+	_v="$1"
+	_k="$2"
+	while [ "${_k}" -gt 0 ]; do
+		# shellcheck disable=SC2059
+		printf "\\$(printf '%03o' $((_v & 255)))"
+		_v=$((_v >> 8))
+		_k=$((_k - 1))
+	done
+}
+
+zeros() {
+	head -c "$1" /dev/zero
+}
+
+crc32() {
+	# Print the CRC-32 of the input as 4 bytes: gzip ends with it and the size
+	gzip -c | tail -c 8 | head -c 4
+}
+
+number_at() {
+	# Print the number of $3 bytes (2 or 4) at offset $2 of file $1
+	od -An -v -j "$2" -N "$3" -t "u$3" "$1" | tr -d ' '
+}
+
+gpt_partition() {
+	# Print a GPT entry. Usage: gpt_partition <type, octal> <first> <last sector>
+	# shellcheck disable=SC2059
+	printf "$1"
+	head -c 16 /dev/urandom
+	le "$2" 8
+	le "$3" 8
+	zeros 80
+}
+
+gpt_header() {
+	# Usage: gpt_header <own sector> <sector of the other one> <sector of the table>
+	{
+		printf 'EFI PART\000\000\001\000'
+		le 92 4
+		zeros 8 # the checksum of the header goes here
+		le "$1" 8
+		le "$2" 8
+		le 34 8
+		le $((_sectors - 34)) 8
+		cat gpt.id
+		le "$3" 8
+		le 128 4
+		le 128 4
+		crc32 <gpt.table
+	} >gpt.head
+	head -c 16 gpt.head
+	crc32 <gpt.head
+	tail -c +21 gpt.head
+	zeros 420
+}
+
+is_iso() {
+	[ "$(dd if="$1" bs=1 skip=32769 count=5 2>/dev/null | tr -d '\000')" = "CD001" ]
+}
+
+make_iso_bootable() {
+	# An MfsBSD ISO starts only from a CD. ISO 9660 leaves the first 32 kB of
+	# the image unused: put the boot code for a disk there, as FreeBSD does it
+	# in its own ISO images. BIOS: pmbr -> isoboot -> /boot/loader of the ISO.
+	# UEFI: the EFI partition is the image that the ISO has for UEFI anyway.
+	# Usage: make_iso_bootable /path/to/iso
+	if [ "$(head -c 32768 "$1" | tr -d '\000' | wc -c)" -gt 0 ]; then
+		echo "The ISO has its own boot code for a disk, it is left as it is"
+		# an ISO is a multiple of 2 kB, the rest of the script needs 4 kB
+		truncate -s $((($(wc -c <"$1") + 4095) / 4096 * 4096)) "$1"
+		return 0
+	fi
+
+	# The boot catalog (El Torito): BIOS is the first entry, UEFI the second
+	_efi_first=0
+	_efi_last=0
+	_cat=$(($(number_at "$1" $((17 * 2048 + 71)) 4) * 2048))
+	case "$(od -An -v -j $((_cat + 64)) -N 2 -t x1 "$1" | tr -d ' ')" in
+	90ef | 91ef)
+		_efi_first=$(($(number_at "$1" $((_cat + 104)) 4) * 4))
+		_efi_last=$((_efi_first + $(number_at "$1" $((_cat + 102)) 2) - 1))
+		;;
+	esac
+	if [ "${_efi_last}" -le "${_efi_first}" ] && [ -d /sys/firmware/efi ]; then
+		exit_error "This ISO cannot start under UEFI, and the server uses UEFI. Nothing was changed."
+	fi
+
+	boot_code >boot.code 2>/dev/null || true
+	if [ "$(sha256sum <boot.code | cut -d ' ' -f 1)" != "${BOOT_CODE_SUM}" ]; then
+		exit_error "The boot code in this script is damaged, download the script again. Nothing was changed."
+	fi
+
+	# room for the second GPT behind the ISO
+	_sectors=$((($(wc -c <"$1") + 33 * 512 + 1048575) / 1048576 * 2048))
+	truncate -s $((_sectors * 512)) "$1"
+
+	head -c 16 /dev/urandom >gpt.id
+	{
+		# freebsd-boot
+		gpt_partition '\235\153\275\203\101\177\334\021\276\013\000\025\140\270\117\017' 34 58
+		if [ "${_efi_last}" -gt "${_efi_first}" ]; then
+			gpt_partition '\050\163\052\301\037\370\322\021\272\113\000\240\311\076\311\073' "${_efi_first}" "${_efi_last}"
+		else
+			zeros 128
+		fi
+		zeros $((126 * 128))
+	} >gpt.table
+	{
+		head -c 440 boot.code
+		zeros 6
+		printf '\000\000\002\000\356\377\377\377'
+		le 1 4
+		le $((_sectors - 1)) 4
+		zeros 48
+		printf '\125\252'
+		gpt_header 1 $((_sectors - 1)) 2
+		cat gpt.table
+		tail -c +441 boot.code
+	} >gpt.first
+	{
+		cat gpt.table
+		gpt_header $((_sectors - 1)) 1 $((_sectors - 33))
+	} >gpt.second
+	# 34 sectors and the 25 of isoboot; a different size means a failed command
+	if [ "$(wc -c <gpt.first)" -ne $((59 * 512)) ] || [ "$(wc -c <gpt.second)" -ne $((33 * 512)) ]; then
+		exit_error "The boot code for the ISO could not be prepared. Nothing was changed."
+	fi
+	dd if=gpt.first of="$1" bs=512 conv=notrunc 2>/dev/null
+	dd if=gpt.second of="$1" bs=512 seek=$((_sectors - 33)) conv=notrunc 2>/dev/null
+	echo "The ISO got the boot code for a disk"
+}
+
+text_at() {
+	# Print the text file at sector _start of image $1. It ends with zeros, in
+	# an ISO the next file may follow them after 2 kB.
+	dd if="$1" bs=512 skip="${_start}" count=8 2>/dev/null |
+		tr '\000\n' '\n\001' | sed -n '1p;1q' | tr -d '\n' | tr '\001' '\n'
+}
+
 put_settings() {
 	# Write the MfsBSD settings into /boot/loader.conf inside image $1.
-	# Linux cannot write to UFS, so the text is replaced in place. The file is
-	# shorter than one UFS fragment (4 kB), so it is in one piece, and about
+	# Linux cannot write to UFS or to an ISO, so the text is replaced in place.
+	# The file is shorter than one UFS fragment (4 kB) and in one piece, about
 	# 1 kB of it are comments. The size stays the same: the rest is filled
 	# with empty lines.
 	_at=$(LC_ALL=C grep -abo 'This is the /boot/loader.conf of your image' "$1" | cut -d: -f1)
@@ -140,9 +281,10 @@ put_settings() {
 	'' | *[!0-9]*) return 1 ;; # not found, or found twice
 	esac
 	_start=$((_at / 512))
-	dd if="$1" bs=512 skip="${_start}" count=8 2>/dev/null | tr -d '\000' >loader.old
+	text_at "$1" >loader.old
 	_size=$(wc -c <loader.old)
-	[ "${_size}" -lt 4096 ] || return 1
+	# a whole number of blocks: the next file may follow without a gap
+	[ $((_size % 2048)) -ne 0 ] && [ "${_size}" -lt 4096 ] || return 1
 	# without the comments and the settings that are replaced; the password
 	# of your own image stays if there is no other one
 	_drop='/^mfsbsd\./d'
@@ -157,7 +299,7 @@ put_settings() {
 	} >loader.txt
 	dd if=loader.txt of="$1" bs=512 seek="${_start}" conv=notrunc 2>/dev/null
 	# read it back
-	dd if="$1" bs=512 skip="${_start}" count=8 2>/dev/null | tr -d '\000' | cmp -s - loader.txt
+	text_at "$1" | cmp -s - loader.txt
 }
 
 image_sum() {
@@ -212,6 +354,139 @@ write_and_restart() {
 	exit 1
 }
 
+# The boot code of FreeBSD 15.2 for make_iso_bootable: /boot/pmbr (440 bytes) and
+# /boot/isoboot. (c) The FreeBSD Project and its contributors, BSD licence.
+# It is a part of the official ISO images, to compare:
+#   head -c 32768 FreeBSD-15.2-RELEASE-amd64-bootonly.iso >h
+#   { head -c 440 h; tail -c +17409 h | head -c 12800; } | sha256sum
+BOOT_CODE_SUM="cf272d8660ffcb6c398332c9b3b68fb58d64cdce41ee6f2783f1c8a442f0edd6"
+boot_code() {
+	base64 -d <<-EOF_CODE | gzip -dc
+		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
+	EOF_CODE
+}
+
 while getopts "a:d:DhkSvyH:i:I:m:p:" flags; do
 	case "${flags}" in
 	a) ISO_HASH="${OPTARG}" ;;
@@ -253,17 +528,8 @@ case "${BSD_IFACE}" in
 *[!a-z0-9]*) exit_error "Invalid FreeBSD interface name for -I: ${BSD_IFACE}" ;;
 esac
 
-# Checksums of the standard images (https://mfsbsd.vx.sk/files/images/); -a wins
 FILENAME_IMG="${URL_IMG##*/}"
-if [ -z "${ISO_HASH}" ]; then
-	case "${FILENAME_IMG}" in
-	mfsbsd-13.0-RELEASE-amd64.img) ISO_HASH=981cfb159ddfc74176a49f0ef01a80fc ;;
-	mfsbsd-13.1-RELEASE-amd64.img) ISO_HASH=095875d116d6539f50a0a3a88a3fb4a1 ;;
-	mfsbsd-13.2-RELEASE-amd64.img) ISO_HASH=1f7fdc2599fa0050dba1e931d75507d1 ;;
-	mfsbsd-14.0-RELEASE-amd64.img) ISO_HASH=07f9585c413338bf98d575adbb4ec8a7 ;;
-	mfsbsd-14.2-RELEASE-amd64.img) ISO_HASH=ec4b18a2dbbc97c882eae587659794c4 ;;
-	esac
-fi
+[ -n "${ISO_HASH}" ] || ISO_HASH=$(known_hash "${FILENAME_IMG}")
 [ -n "${ISO_HASH}" ] || exit_error "No checksum defined for ${FILENAME_IMG}. Use -a to provide one."
 check_iso_hash
 
@@ -285,15 +551,19 @@ trap cleanup EXIT
 trap 'exit 1' HUP INT TERM
 ensure_wget
 RAM_DIR=$(mktemp -d)
-mount -t tmpfs -o size=300m tmpfs "${RAM_DIR}"
+# a limit, not a reservation
+mount -t tmpfs -o size="$(awk '/^MemAvailable:/ { a = $2 } /^MemFree:/ { f = $2 } END { print int((a ? a : f) * 3 / 4) }' /proc/meminfo)k" tmpfs "${RAM_DIR}"
 cd "${RAM_DIR}"
 IMG="${RAM_DIR}/mfsbsd.img"
 download_image "${URL_IMG}" "${IMG}"
-echo "md5 OK"
+echo "${HASH_TYPE} OK"
+if is_iso "${IMG}"; then
+	make_iso_bootable "${IMG}"
+fi
 
 IMG_SIZE=$(wc -c <"${IMG}")
 [ $((IMG_SIZE % 4096)) -eq 0 ] && [ "${IMG_SIZE}" -gt 0 ] ||
-	exit_error "${FILENAME_IMG} is not a raw disk image: its size is not a multiple of 4096 bytes. Nothing was changed."
+	exit_error "${FILENAME_IMG} is not a disk image: its size is not a multiple of 4096 bytes. Nothing was changed."
 IMG_BLOCKS=$((IMG_SIZE / 4096))
 [ $((IMG_SIZE / 512)) -le "$(cat "${SYS_DISK}/size")" ] || exit_error "${DISK} is smaller than the image. Nothing was changed."
 
