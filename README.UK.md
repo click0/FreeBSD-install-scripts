@@ -4,7 +4,7 @@
 ### Склад
 ***
 - `gozfs.sh` - скрипт для встановлення FreeBSD на ZFS. Розмір блоку обирається ключем `-a` (`512b`, `4k` (за замовчуванням) або `8k`).
-- `install_mfsbsd_img_to_sda.sh` - скрипт для запису [MfsBSD](https://mfsbsd.vx.sk/) .img поверх цілого диска працюючої системи Linux: для rescue Linux і систем без GRUB. **Стирає диск**
+- `install_mfsbsd_img_to_sda.sh` - скрипт для запису [MfsBSD](https://mfsbsd.vx.sk/) .img або .iso поверх цілого диска працюючої системи Linux: для rescue Linux і систем без GRUB. **Стирає диск**
 - `install_mfsbsd_iso.sh` - скрипт для запису [MfsBSD](https://mfsbsd.vx.sk/) ISO _на працюючу_ систему Linux
 - `mfsbsd_repack.sh` - скрипт для перепакування образу MfsBSD з додаванням мережевих налаштувань.
 - `zfsnetkey` - rc-скрипт, який розблоковує зашифрований датасет паролем із мережі. Необов'язковий, `gozfs.sh` його не встановлює.
@@ -178,9 +178,10 @@
         sh install_mfsbsd_iso.sh -m https://mfsbsd.vx.sk/files/iso/12/amd64/mfsbsd-12.2-RELEASE-amd64.iso -a 00eba73ac3a2940b533f2348da88d524 -p 'my_new_pass'
     Повний синтаксис:
     ```
-    # sh install_mfsbsd_iso.sh [-DhSUv] [-m url_iso -a md5_iso] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
+    # sh install_mfsbsd_iso.sh [-DhSUv] [-m url_iso -a checksum] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
     ```
 
+    - `-a` - контрольна сума ISO, md5 або sha256. Для стандартних образів вона не потрібна.
     - Мережеві налаштування беруться з працюючої Linux. Перед перезавантаженням перевірте таблицю, яку друкує скрипт.
     - MfsBSD запускається один раз: наступне перезавантаження повертає Linux. Скасувати запуск до перезавантаження (у RHEL та подібних — `grub2-editenv` і `/boot/grub2/grubenv`):
 
@@ -196,12 +197,13 @@
         sh install_mfsbsd_img_to_sda.sh -d sda -p 'my_new_pass'
     Повний синтаксис:
     ```
-    # sh install_mfsbsd_img_to_sda.sh [-DhkSvy] [-d disk] [-m url_img -a md5_img] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
+    # sh install_mfsbsd_img_to_sda.sh [-DhkSvy] [-d disk] [-m url_img -a checksum] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
     ```
     - **Усе, що є на диску, буде втрачено.** Скрипт показує диск і просить набрати його ім'я, `-y` вимикає запитання. Потім записує образ, звіряє з ним диск і одразу перезавантажує сервер.
     - `-d` можна не вказувати, якщо диск у сервері один. Якщо дисків кілька, оберіть той, з якого сервер завантажується.
     - Другий файл потрібен у тій самій директорії: функції у скриптів спільні.
-    - Мережеві налаштування та пароль записуються в образ. Власний образ із готовими налаштуваннями пишеться без змін із ключем `-k`.
+    - Мережеві налаштування та пароль записуються в образ. Ключ `-k` залишає готові налаштування вашого власного образу.
+    - `-m` приймає і `.img`, і `.iso`. ISO запускається лише з CD, тому скрипт додає до нього завантажувач для диска, для BIOS і UEFI, як це робить FreeBSD у своїх ISO. Образ має повністю вміститися в пам'ять сервера.
     - MfsBSD залишається на диску й запускається після кожного перезавантаження, доки ви не встановите FreeBSD скриптом `gozfs.sh`.
     - UEFI: Secure Boot має бути вимкнено. Диски із секторами 4096 байтів не підтримуються.
 

@@ -7,7 +7,7 @@
 
 script_type="self-contained"
 # shellcheck disable=SC2034
-version_script="1.32"
+version_script="1.33"
 
 set -e
 
@@ -1084,12 +1084,36 @@ check_free_space_boot() {
 
 }
 
-check_iso_hash() {
-	ISO_HASH=$(printf '%s' "${ISO_HASH}" | tr 'A-F' 'a-f')
-	case "${ISO_HASH}" in
-	*[!0-9a-f]*) exit_error "-a needs an md5 sum: 32 hexadecimal digits." ;;
+known_hash() {
+	# Print the md5 sum of standard image $1 (https://mfsbsd.vx.sk/files/)
+	case "$1" in
+	mfsbsd-12.2-RELEASE-amd64.iso) echo 00eba73ac3a2940b533f2348da88d524 ;;
+	mfsbsd-13.0-RELEASE-amd64.iso) echo 149ca4ecf9b39af7218481d13c3325b4 ;;
+	mfsbsd-13.1-RELEASE-amd64.iso) echo 128ad6b7cc8cb0f163e293d570136e93 ;;
+	mfsbsd-13.2-RELEASE-amd64.iso) echo def450bae216370b68d98759b2b9e331 ;;
+	mfsbsd-14.0-RELEASE-amd64.iso) echo bffaf11a441105b54823981416ae0166 ;;
+	mfsbsd-14.1-RELEASE-amd64.iso) echo 97aea6b90dc85fbcdb31d068a9ae5d27 ;;
+	mfsbsd-14.2-RELEASE-amd64.iso) echo fa759413318fedb911054bbc1c119a57 ;;
+	mfsbsd-13.0-RELEASE-amd64.img) echo 981cfb159ddfc74176a49f0ef01a80fc ;;
+	mfsbsd-13.1-RELEASE-amd64.img) echo 095875d116d6539f50a0a3a88a3fb4a1 ;;
+	mfsbsd-13.2-RELEASE-amd64.img) echo 1f7fdc2599fa0050dba1e931d75507d1 ;;
+	mfsbsd-14.0-RELEASE-amd64.img) echo 07f9585c413338bf98d575adbb4ec8a7 ;;
+	mfsbsd-14.2-RELEASE-amd64.img) echo ec4b18a2dbbc97c882eae587659794c4 ;;
 	esac
-	[ "${#ISO_HASH}" -eq 32 ] || exit_error "-a needs an md5 sum: 32 hexadecimal digits."
+}
+
+check_iso_hash() {
+	# Check the checksum and set HASH_TYPE by its length
+	ISO_HASH="${ISO_HASH#sha256:}" # as GitHub shows it
+	ISO_HASH=$(printf '%s' "${ISO_HASH}" | tr 'A-F' 'a-f')
+	case "${#ISO_HASH}:${ISO_HASH}" in
+	*:*[!0-9a-f]*) HASH_TYPE="" ;;
+	32:*) HASH_TYPE="md5" ;;
+	64:*) HASH_TYPE="sha256" ;;
+	*) HASH_TYPE="" ;;
+	esac
+	[ -n "${HASH_TYPE}" ] ||
+		exit_error "-a needs an md5 sum (32 hexadecimal digits) or a sha256 sum (64 hexadecimal digits)."
 }
 
 ensure_tool() {
@@ -1110,32 +1134,33 @@ ensure_wget() {
 	ensure_tool wget || exit_error "wget is needed and could not be installed. Install it and run the script again."
 }
 
-file_md5() {
-	md5sum "$1" | cut -d ' ' -f 1
+file_hash() {
+	# Print the checksum of file $1, of the same type as ISO_HASH
+	"${HASH_TYPE}sum" "$1" | cut -d ' ' -f 1
 }
 
 download_image() {
-	# Usage: download_image <url> <destination>; checks the md5 sum as well.
-	# A file with a wrong sum never gets the final name.
+	# Usage: download_image <url> <destination>; checks the checksum as well.
+	# A file with a wrong checksum never gets the final name.
 	# No ping probe here: ICMP is often filtered, and the host part of the URL
 	# may carry a port.
 	wget --tries=3 --timeout=30 -O "$2.part" "$1" || {
 		rm -f "$2.part"
 		exit_error "Can't download $1"
 	}
-	_md5=$(file_md5 "$2.part")
-	if [ "${_md5}" != "${ISO_HASH}" ]; then
+	_hash=$(file_hash "$2.part")
+	if [ "${_hash}" != "${ISO_HASH}" ]; then
 		rm -f "$2.part"
-		exit_error "md5 mismatch: ${ISO_HASH} expected, ${_md5} downloaded. The downloaded file was removed."
+		exit_error "${HASH_TYPE} mismatch: ${ISO_HASH} expected, ${_hash} downloaded. The downloaded file was removed."
 	fi
 	mv -f "$2.part" "$2"
 }
 
 usage() {
 	cat <<-EOF
-		Usage: $0 [-DhSUv] [-m url_iso -a md5_iso] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
+		Usage: $0 [-DhSUv] [-m url_iso -a checksum] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
 
-		  -a :  Md5 checksum rescue ISO
+		  -a :  Checksum of the ISO: md5 or sha256. Known for the standard ones.
 		  -D :  Force DHCP/SLAAC for both IPv4 and IPv6 (override auto-detection).
 		        Useful when Linux uses static config but mfsbsd should DHCP
 		        (e.g. cloud images where DHCP is the canonical configuration).
@@ -1263,19 +1288,7 @@ fi
 
 FILENAME_ISO=${MFSBSDISO##*/}
 
-# Checksums of the standard images (https://mfsbsd.vx.sk/files/iso/); -a wins
-if [ -z "${ISO_HASH}" ]; then
-	case ${FILENAME_ISO} in
-	mfsbsd-12.2-RELEASE-amd64.iso) ISO_HASH=00eba73ac3a2940b533f2348da88d524 ;;
-	mfsbsd-13.0-RELEASE-amd64.iso) ISO_HASH=149ca4ecf9b39af7218481d13c3325b4 ;;
-	mfsbsd-13.1-RELEASE-amd64.iso) ISO_HASH=128ad6b7cc8cb0f163e293d570136e93 ;;
-	mfsbsd-13.2-RELEASE-amd64.iso) ISO_HASH=def450bae216370b68d98759b2b9e331 ;;
-	mfsbsd-14.0-RELEASE-amd64.iso) ISO_HASH=bffaf11a441105b54823981416ae0166 ;;
-	mfsbsd-14.1-RELEASE-amd64.iso) ISO_HASH=97aea6b90dc85fbcdb31d068a9ae5d27 ;;
-	mfsbsd-14.2-RELEASE-amd64.iso) ISO_HASH=fa759413318fedb911054bbc1c119a57 ;;
-	esac
-fi
-
+[ -n "${ISO_HASH}" ] || ISO_HASH=$(known_hash "${FILENAME_ISO}")
 [ -z "${ISO_HASH}" ] && exit_error "No checksum defined for ${FILENAME_ISO}. Use -a to provide one."
 check_iso_hash
 
@@ -1287,17 +1300,17 @@ network_settings
 mkdir -p "$DIR_ISO"
 cd "$DIR_ISO" || exit 1
 
-if [ -f "$FILENAME_ISO" ] && [ "$(file_md5 "$FILENAME_ISO")" = "${ISO_HASH}" ]; then
+if [ -f "$FILENAME_ISO" ] && [ "$(file_hash "$FILENAME_ISO")" = "${ISO_HASH}" ]; then
 	echo "${DIR_ISO}/${FILENAME_ISO} is already here"
 else
 	if [ -e "$FILENAME_ISO" ]; then
-		echo "${DIR_ISO}/${FILENAME_ISO} has a wrong md5 sum, downloading it again"
+		echo "${DIR_ISO}/${FILENAME_ISO} has a wrong checksum, downloading it again"
 	fi
 	check_free_space_boot
 	ensure_wget
 	download_image "$MFSBSDISO" "$FILENAME_ISO"
 fi
-echo "md5 OK"
+echo "${HASH_TYPE} OK"
 
 make_password_hash
 print_network_settings
