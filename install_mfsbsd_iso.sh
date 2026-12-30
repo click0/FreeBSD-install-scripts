@@ -7,7 +7,7 @@
 
 script_type="self-contained"
 # shellcheck disable=SC2034
-version_script="1.31"
+version_script="1.32"
 
 set -e
 
@@ -26,7 +26,7 @@ MFSBSDISO="https://mfsbsd.vx.sk/files/iso/14/amd64/mfsbsd-14.0-RELEASE-amd64.iso
 INTERFACE="em0" # default placeholder; only used if -i is given
 INTERFACE_USER_SET=0
 BSD_IFACE="" # FreeBSD name of that interface (-I); guessed from the Linux driver when empty
-NEED_FREE_SPACE="99" # in megabytes!
+NEED_FREE_SPACE="110" # in megabytes!
 DIR_ISO=/boot/images
 GRUB_CONFIG=/etc/grub.d/40_custom
 BOOT_MODE=""
@@ -52,12 +52,8 @@ detect_boot_mode() {
 
 }
 
-detect_secure_boot() {
-
-	if [ "${BOOT_MODE}" != "uefi" ]; then
-		return 0
-	fi
-
+secure_boot_state() {
+	# Print the state of Secure Boot in the words of mokutil, or nothing
 	sb_state=""
 	if command -v mokutil >/dev/null 2>&1; then
 		sb_state=$(mokutil --sb-state 2>/dev/null || true)
@@ -73,7 +69,16 @@ detect_secure_boot() {
 		fi
 	fi
 
-	case "${sb_state}" in
+	echo "${sb_state}"
+}
+
+detect_secure_boot() {
+
+	if [ "${BOOT_MODE}" != "uefi" ]; then
+		return 0
+	fi
+
+	case "$(secure_boot_state)" in
 	*"validation is disabled"*)
 		# shim does not verify anything: the same as Secure Boot off
 		;;
@@ -136,8 +141,11 @@ grub_tool() {
 }
 
 grub_access_lines() {
-	# Print GRUB commands that make the filesystem holding directory $1
-	# the current GRUB root.
+	# Print GRUB commands that set mfsbsd_dev to the filesystem holding
+	# directory $1.
+	# "root" is left alone: the Linux entries of RHEL-like systems (BLS) rely
+	# on its value and have no "search" of their own, so with another "root"
+	# the fallback to Linux ends with "file /vmlinuz... not found".
 	# Device names like (hd0,1) are not stable, and without device.map
 	# "grub-probe --target=drive" returns (hostdisk//dev/...), which GRUB
 	# does not understand at boot time. So the filesystem is found by UUID.
@@ -158,17 +166,17 @@ grub_access_lines() {
 	# GRUB does not find a filesystem on LVM or software RAID at all.
 	_hint=$("${_probe}" --target=compatibility_hint "${_dir}" 2>/dev/null || true)
 	if [ -n "${_hint}" ]; then
-		printf "\t\tset root='%s'\n" "${_hint}"
+		printf "\t\tset mfsbsd_dev='%s'\n" "${_hint}"
 	fi
 	_hints=$("${_probe}" --target=hints_string "${_dir}" 2>/dev/null || true)
 	if [ -n "${_hints}" ]; then
 		printf '\t\tif [ x$feature_platform_search_hint = xy ]; then\n'
-		printf '\t\t\tsearch --no-floppy --fs-uuid --set=root %s %s\n' "${_hints}" "${_uuid}"
+		printf '\t\t\tsearch --no-floppy --fs-uuid --set=mfsbsd_dev %s %s\n' "${_hints}" "${_uuid}"
 		printf '\t\telse\n'
-		printf '\t\t\tsearch --no-floppy --fs-uuid --set=root %s\n' "${_uuid}"
+		printf '\t\t\tsearch --no-floppy --fs-uuid --set=mfsbsd_dev %s\n' "${_uuid}"
 		printf '\t\tfi\n'
 	else
-		printf '\t\tsearch --no-floppy --fs-uuid --set=root %s\n' "${_uuid}"
+		printf '\t\tsearch --no-floppy --fs-uuid --set=mfsbsd_dev %s\n' "${_uuid}"
 	fi
 }
 
@@ -212,7 +220,8 @@ ensure_efi_grub_modules() {
 	# "kfreebsd" (bsd.mod) under UEFI: the running GRUB loads its modules
 	# from <grub directory>/x86_64-efi. Debian and Ubuntu keep them there,
 	# RHEL-like systems install them under /usr/lib/grub only.
-	_gd=$(grub_dir) || return 1
+	[ -n "${GRUB_DIR}" ] || return 1
+	_gd="${GRUB_DIR}"
 	if [ -f "${_gd}/x86_64-efi/bsd.mod" ]; then
 		return 0
 	fi
@@ -227,15 +236,108 @@ ensure_efi_grub_modules() {
 	return 1
 }
 
-grub_dir() {
-	# Print the directory of the GRUB configuration in use
-	for _d in /boot/grub /boot/grub2; do
-		if [ -f "${_d}/grub.cfg" ]; then
-			echo "${_d}"
-			return 0
+find_grub_config() {
+	# Set GRUB_CFG to the configuration the running GRUB really reads,
+	# GRUB_DIR to its directory and GRUB_MKCONFIG to the tool that makes it.
+	GRUB_MKCONFIG=""
+	GRUB_CFG=""
+	GRUB_DIR=""
+	# Proxmox VE on ZFS under UEFI: grub.cfg is there, but systemd-boot starts
+	# the system. A boot loader leaves its name in this variable.
+	if cat /sys/firmware/efi/efivars/LoaderInfo-* 2>/dev/null | tr -d '\000' | grep -aq systemd-boot; then
+		return 1
+	fi
+	if command -v update-grub >/dev/null 2>&1; then
+		GRUB_MKCONFIG="update-grub"
+		GRUB_CFG=/boot/grub/grub.cfg
+	elif command -v grub2-mkconfig >/dev/null 2>&1; then
+		GRUB_MKCONFIG="grub2-mkconfig"
+		GRUB_CFG=/boot/grub2/grub.cfg
+		# RHEL 7 and 8 under UEFI keep the whole configuration on the ESP.
+		# In later releases (and in cloud images) that file is a short stub
+		# that loads /boot/grub2/grub.cfg.
+		_cfg=$(readlink -f /etc/grub2-efi.cfg 2>/dev/null || true)
+		if [ -d /sys/firmware/efi ] && [ -n "${_cfg}" ] &&
+			grep -q '^### BEGIN /etc/grub.d/' "${_cfg}" 2>/dev/null; then
+			GRUB_CFG="${_cfg}"
+		fi
+	elif command -v grub-mkconfig >/dev/null 2>&1; then
+		GRUB_MKCONFIG="grub-mkconfig"
+		GRUB_CFG=/boot/grub/grub.cfg
+	fi
+	if [ -z "${GRUB_CFG}" ] || [ ! -f "${GRUB_CFG}" ] || [ ! -f "${GRUB_CONFIG}" ]; then
+		GRUB_MKCONFIG=""
+		return 1
+	fi
+	GRUB_DIR=$(dirname "${GRUB_CFG}")
+}
+
+make_grub_config() {
+	if [ "${GRUB_MKCONFIG}" = "update-grub" ]; then
+		update-grub
+	else
+		"${GRUB_MKCONFIG}" -o "${GRUB_CFG}"
+	fi
+}
+
+drop_grub_entry() {
+	# Remove the entry an earlier run has left in GRUB_CONFIG
+	# Returns 1 if there was none
+	grep -q "${MFSBSD_MARKER}" "${GRUB_CONFIG}" 2>/dev/null || return 1
+	sed -i "/${MFSBSD_MARKER}/,/${MFSBSD_MARKER_END}/d" "${GRUB_CONFIG}"
+}
+
+grub_rejects_loader() {
+	# GRUB 2.02 of RHEL 7/8 asks shim to verify every chainloaded file, even
+	# with Secure Boot off. shim turns FreeBSD's loader.efi down, and
+	# "chainloader" does nothing at all. Later releases ask only with Secure
+	# Boot on. The function that does it is visible by name in GRUB's file.
+	grep -aqs 'linuxefi_secure_validate' "${ESP_DIR}"/EFI/*/grubx64.efi
+}
+
+efi_boot_entries() {
+	# Print the numbers of the firmware boot entries named "mfsbsd"
+	efibootmgr 2>/dev/null | sed -n 's/^Boot\([0-9A-Fa-f]\{4\}\)\*\{0,1\}[[:space:]]\{1,\}mfsbsd\([[:space:]].*\)\{0,1\}$/\1/p'
+}
+
+drop_efi_boot_entries() {
+	command -v efibootmgr >/dev/null 2>&1 || return 0
+	for _num in $(efi_boot_entries); do
+		efibootmgr -q -B -b "${_num}" || true
+	done
+}
+
+efi_boot_next() {
+	# Start /EFI/mfsbsd/loader.efi from the ESP through the firmware, without
+	# GRUB. BootNext works once; the entry is not added to the boot order.
+	if ! ensure_tool efibootmgr; then
+		echo "efibootmgr could not be installed: MfsBSD cannot be started through the UEFI firmware"
+		return 1
+	fi
+	_dev=$(awk -v m="${ESP_DIR}" '$2 == m && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+	_name=$(basename "$(readlink -f "${_dev}")")
+	# ESP on software RAID 1: the firmware sees the disks of the array
+	for _s in "/sys/class/block/${_name}"/slaves/*; do
+		if [ -e "${_s}" ]; then
+			_name="${_s##*/}"
+			break
 		fi
 	done
-	return 1
+	_part=$(cat "/sys/class/block/${_name}/partition" 2>/dev/null) || {
+		echo "Cannot find the disk with the ESP (${_dev})"
+		return 1
+	}
+	_disk=$(basename "$(readlink -f "/sys/class/block/${_name}/..")")
+	drop_efi_boot_entries
+	efibootmgr -q -C -d "/dev/${_disk}" -p "${_part}" -L mfsbsd -l '\EFI\mfsbsd\loader.efi' || return 1
+	_num=$(efi_boot_entries | head -1)
+	if [ -z "${_num}" ] || ! efibootmgr -q -n "${_num}" ||
+		! efibootmgr | grep -qi "^BootNext: ${_num}"; then
+		echo "The UEFI firmware does not accept a one-time boot entry"
+		drop_efi_boot_entries
+		return 1
+	fi
+	return 0
 }
 
 can_boot_once() {
@@ -244,7 +346,7 @@ can_boot_once() {
 	# (or is rebooted) returns to Linux instead of looping. If GRUB cannot
 	# even start the entry, it falls back to the entry that was the default.
 	# GRUB can write the environment block only on a plain filesystem.
-	GRUB_DIR=$(grub_dir) || return 1
+	[ -n "${GRUB_DIR}" ] || return 1
 	_probe=$(grub_tool probe) || return 1
 	grub_tool editenv >/dev/null || return 1
 	[ -z "$("${_probe}" --target=abstraction "${GRUB_DIR}" 2>/dev/null)" ] || return 1
@@ -255,23 +357,29 @@ can_boot_once() {
 }
 
 grub_default_lines() {
-	# Print the GRUB commands that select the "mfsbsd" menu entry
+	# Print the GRUB commands that select the "mfsbsd" menu entry.
+	# GRUB can go back only to an entry with a number. RHEL-like systems keep
+	# an id in "default" ("177b4ae0...-5.14.0"), GRUB would take its leading
+	# digits for the number and stay in the menu: then it is the first entry.
 	if [ "${BOOT_ONCE}" = "1" ]; then
 		cat << 'EOF'
 if [ "${mfsbsd_once}" = "1" ]; then
 	set mfsbsd_once=
 	save_env mfsbsd_once
-	set fallback="${default}"
+EOF
+	fi
+	cat << 'EOF'
+	insmod regexp
+	if regexp '^[0-9]+$' "${default}"; then
+		set fallback="${default}"
+	else
+		set fallback="0"
+	fi
 	set default="mfsbsd"
 	set timeout=1
-fi
 EOF
-	else
-		cat << 'EOF'
-set fallback="${default}"
-set default="mfsbsd"
-set timeout=1
-EOF
+	if [ "${BOOT_ONCE}" = "1" ]; then
+		echo "fi"
 	fi
 }
 
@@ -630,16 +738,15 @@ ${MFSBSD_MARKER}
 EOF
 	grub_access_lines "$(dirname "$1")" >>"${GRUB_TEMP}"
 	if [ -n "${RELOCATOR_FIX}" ]; then
-		printf '\t\tinsmod %s\n' "$(grub_rel_path "${RELOCATOR_FIX}")" >>"${GRUB_TEMP}"
+		printf '\t\tinsmod ($mfsbsd_dev)%s\n' "$(grub_rel_path "${RELOCATOR_FIX}")" >>"${GRUB_TEMP}"
 	fi
 	cat << EOF >>"${GRUB_TEMP}"
-		set isofile="${_iso_rel}"
+		set isofile="(\$mfsbsd_dev)${_iso_rel}"
 		loopback loop \$isofile
 		kfreebsd (loop)/boot/kernel/kernel.gz -v
 		# kfreebsd_loadenv (loop)/boot/device.hints
 		# kfreebsd_module (loop)/boot/kernel/geom_uzip.ko
 		kfreebsd_module (loop)/boot/kernel/ahci.ko
-		kfreebsd_module (loop)/mfsroot.gz type=mfs_root
 		set kFreeBSD.vfs.root.mountfrom="ufs:/dev/md0"
 EOF
 
@@ -664,13 +771,19 @@ EOF
 
 	emit_mfsbsd_net "${GRUB_TEMP}" "${_grub_prefix}"
 
+	# The last command must fail if MfsBSD cannot be loaded: GRUB of RHEL 9
+	# falls back to Linux only when the entry itself ends with an error, and
+	# "set" is always a success. GRUB reads the variables later, at the start.
+	printf '\t\tkfreebsd_module (loop)/mfsroot.gz type=mfs_root\n' >>"${GRUB_TEMP}"
+
 	{
 		printf '\t}\n\n'
 		grub_default_lines
 		printf '\n%s\n' "${MFSBSD_MARKER_END}"
 	} >>"${GRUB_TEMP}"
 
-	# Atomic append to GRUB config
+	# Replace the entry of an earlier run
+	drop_grub_entry || true
 	cat "${GRUB_TEMP}" >>"${GRUB_CONFIG}"
 	rm -f "${GRUB_TEMP}"
 
@@ -691,7 +804,7 @@ EOF
 	grub_access_lines "${ESP_DIR}" >>"${GRUB_TEMP}"
 	cat << EOF >>"${GRUB_TEMP}"
 		insmod chain
-		chainloader ${_efi_loader_path}
+		chainloader (\$mfsbsd_dev)${_efi_loader_path}
 EOF
 	{
 		printf '\t}\n\n'
@@ -699,20 +812,111 @@ EOF
 		printf '\n%s\n' "${MFSBSD_MARKER_END}"
 	} >>"${GRUB_TEMP}"
 
-	# Atomic append to GRUB config
+	# Replace the entry of an earlier run
+	drop_grub_entry || true
 	cat "${GRUB_TEMP}" >>"${GRUB_CONFIG}"
 	rm -f "${GRUB_TEMP}"
 
+}
+
+find_net_cards() {
+	# Print the network cards behind Linux interface $1, one per line: the
+	# interface itself, or what a bridge, bond or macvlan is made of.
+	# "vlan:<name>" stands for a tagged VLAN.
+	if [ -e "/sys/class/net/$1/device" ]; then
+		echo "$1"
+		return 0
+	fi
+	if grep -qs '^DEVTYPE=vlan$' "/sys/class/net/$1/uevent"; then
+		echo "vlan:$1"
+		return 0
+	fi
+	_active=$(cat "/sys/class/net/$1/bonding/active_slave" 2>/dev/null || true)
+	if [ -n "${_active}" ]; then
+		find_net_cards "${_active}"
+		return 0
+	fi
+	for _lower in "/sys/class/net/$1"/lower_*; do
+		if [ -e "${_lower}" ]; then
+			find_net_cards "${_lower##*/lower_}"
+		fi
+	done
+}
+
+choose_net_card() {
+	# Set net_card to the network card behind net_iface: MfsBSD finds the card
+	# by its MAC address, and a bridge can have an address of its own.
+	_cards=$(find_net_cards "${net_iface}")
+	case "${_cards}" in
+	*vlan:*)
+		exit_error "The network of ${net_iface} goes through a tagged VLAN (${_cards#*vlan:}). MfsBSD would have no network. Nothing was changed."
+		;;
+	'')
+		exit_error "There is no network card behind ${net_iface}. Pass the card with -i. Nothing was changed."
+		;;
+	esac
+	if [ "$(echo "${_cards}" | wc -l)" -gt 1 ]; then
+		# several ports: the ones with a link
+		_linked=""
+		for _c in ${_cards}; do
+			if [ "$(cat "/sys/class/net/${_c}/carrier" 2>/dev/null)" = "1" ]; then
+				_linked="${_linked} ${_c}"
+			fi
+		done
+		_linked="${_linked# }"
+		if [ -d "/sys/class/net/$(basename "$(readlink -f "/sys/class/net/${_c}/master")")/bonding" ]; then
+			_linked="${_linked%% *}" # the ports of a bond are equal
+		fi
+		case "${_linked}" in
+		'' | *' '*)
+			exit_error "There are several network cards behind ${net_iface}: $(echo "${_cards}" | tr '\n' ' '). Pass the one to use with -i. Nothing was changed."
+			;;
+		esac
+		_cards="${_linked}"
+	fi
+	net_card="${_cards}"
+}
+
+card_mac() {
+	# Print the MAC address of card $1 as FreeBSD will see it: the ports of a
+	# bond share one address under Linux, and the address can be changed.
+	_mac=$(ip -o link show dev "$1" | sed -n 's/.* permaddr \([0-9A-Fa-f:]*\).*/\1/p')
+	if [ -z "${_mac}" ]; then
+		_mac=$(cat "/sys/class/net/$1/bonding_slave/perm_hwaddr" 2>/dev/null || true)
+	fi
+	if [ -z "${_mac}" ]; then
+		_mac=$(ip -o link show dev "$1" | sed -n 's/.*link\/ether \([0-9A-Fa-f:]*\).*/\1/p')
+	fi
+	echo "${_mac}"
+}
+
+first_gateway() {
+	# Print the first gateway of "ip route show default" on stdin. The gateway
+	# is not always the third word: "default nhid 27 via fe80::1 dev ...".
+	awk '{ for (i = 1; i < NF; i++) if ($i == "via" && $(i + 1) != "inet6") { print $(i + 1); exit } }'
 }
 
 network_settings() {
 
 	# 1. Choose interface: explicit -i takes priority; otherwise the one
 	#    carrying the default route under Linux; last resort - first non-lo up.
-	if [ "${INTERFACE_USER_SET}" = "1" ] && \
-	   ip -o link show dev "${INTERFACE}" >/dev/null 2>&1; then
+	net_card=""
+	if [ "${INTERFACE_USER_SET}" = "1" ]; then
+		if [ ! -e "/sys/class/net/${INTERFACE}" ]; then
+			exit_error "Interface ${INTERFACE} (-i) not found. There are: $(ls /sys/class/net | tr '\n' ' '). Nothing was changed."
+		fi
 		net_iface="${INTERFACE}"
 		echo "Using user-specified interface: ${net_iface}"
+		# A port of a bridge or bond: the address is on the bridge or bond
+		_top="${net_iface}"
+		while [ -z "$(ip -4 -o addr show dev "${_top}" scope global)" ] && [ -e "/sys/class/net/${_top}/master" ]; do
+			_top=$(basename "$(readlink -f "/sys/class/net/${_top}/master")")
+		done
+		if [ "${_top}" != "${net_iface}" ] && [ -n "$(ip -4 -o addr show dev "${_top}" scope global)" ]; then
+			net_card="${net_iface}"
+			net_iface="${_top}"
+			echo "${net_card} is a part of ${net_iface}: the address is taken from ${net_iface}"
+		fi
 	else
 		net_iface=$(ip -4 route get 8.8.8.8 2>/dev/null \
 			| awk '{for (i=1;i<=NF;i++) if ($i=="dev") {print $(i+1); exit}}')
@@ -723,6 +927,10 @@ network_settings() {
 		echo "Auto-detected interface: ${net_iface:-<none>}"
 	fi
 	[ -z "${net_iface}" ] && exit_error "Cannot determine network interface"
+	[ -n "${net_card}" ] || choose_net_card
+	if grep -qs '802\.3ad' "/sys/class/net/${net_card}/master/bonding/mode"; then
+		echo "WARNING: ${net_card} is a part of an LACP bond. MfsBSD will use this card alone: the switch must accept a link without LACP." >&2
+	fi
 
 	# 2. IPv4 address / mask / gateway from chosen interface only
 	ip=$(ip -4 -o addr show dev "${net_iface}" scope global \
@@ -731,10 +939,8 @@ network_settings() {
 	ip_mask_short=$(ip -4 -o addr show dev "${net_iface}" scope global \
 		| awk '{print $4}' | cut -d/ -f2 | head -1)
 	ip_mask_short=${ip_mask_short:-"24"}
-	ip_default=$(ip -4 route show default dev "${net_iface}" 2>/dev/null \
-		| awk '{print $3; exit}')
-	[ -z "${ip_default}" ] && ip_default=$(ip -4 route show default 2>/dev/null \
-		| awk '{print $3; exit}')
+	ip_default=$(ip -4 route show default dev "${net_iface}" 2>/dev/null | first_gateway)
+	[ -z "${ip_default}" ] && ip_default=$(ip -4 route show default 2>/dev/null | first_gateway)
 
 	# 3. IPv4 mode auto-detect (DHCP vs static)
 	ip_mode="static"
@@ -746,9 +952,15 @@ network_settings() {
 	[ "${FORCE_DHCP}" = "1" ] && ip_mode="dhcp"
 	[ "${FORCE_STATIC}" = "1" ] && ip_mode="static"
 
-	# 4. IPv6 address (preserve prefix length!) + gateway
-	ipv6_full=$(ip -6 -o addr show dev "${net_iface}" scope global \
-		| awk '{print $4}' | head -1)
+	# 4. IPv6 address (preserve prefix length!) + gateway. An address set by
+	#    hand is preferred to one from SLAAC or DHCPv6: those have a lifetime
+	#    ("dynamic") or make temporary addresses ("mngtmpaddr").
+	#    "noprefixroute" says nothing: NetworkManager sets it on every address.
+	_addrs6=$(ip -6 -o addr show dev "${net_iface}" scope global \
+		| grep -v ' temporary\| deprecated\| dadfailed' || true)
+	_addr6=$(echo "${_addrs6}" | grep -v ' dynamic\| mngtmpaddr' | head -1)
+	[ -n "${_addr6}" ] || _addr6=$(echo "${_addrs6}" | head -1)
+	ipv6_full=$(echo "${_addr6}" | awk '{print $4}')
 	ipv6=${ipv6_full%%/*}
 	ipv6=${ipv6:-"::1"}
 	if [ -n "${ipv6_full}" ] && [ "${ipv6_full}" != "${ipv6_full##*/}" ]; then
@@ -757,28 +969,22 @@ network_settings() {
 		ipv6_prefix="64"
 	fi
 
-	ipv6_default=$(ip -6 route show default dev "${net_iface}" 2>/dev/null \
-		| awk '{print $3; exit}')
-	[ -z "${ipv6_default}" ] && ipv6_default=$(ip -6 route show default 2>/dev/null \
-		| awk '{print $3; exit}')
+	ipv6_default=$(ip -6 route show default dev "${net_iface}" 2>/dev/null | first_gateway)
+	[ -z "${ipv6_default}" ] && ipv6_default=$(ip -6 route show default 2>/dev/null | first_gateway)
 	# 5. IPv6 mode auto-detect (SLAAC vs static)
 	ipv6_mode="none"
 	if [ -n "${ipv6_full}" ] && [ "${ipv6}" != "::1" ]; then
 		ipv6_mode="static"
-		if ip -6 -o addr show dev "${net_iface}" 2>/dev/null \
-			| grep -qE 'dynamic|mngtmpaddr|noprefixroute'; then
-			ipv6_mode="slaac"
-		elif ip -6 route show default dev "${net_iface}" 2>/dev/null | grep -q 'proto ra'; then
-			ipv6_mode="slaac"
-		fi
+		case "${_addr6}" in
+		*' dynamic'* | *' mngtmpaddr'*) ipv6_mode="slaac" ;;
+		esac
 		[ "${FORCE_DHCP}" = "1" ] && ipv6_mode="slaac"
 		[ "${FORCE_STATIC}" = "1" ] && ipv6_mode="static"
 	fi
 
-	# 6. MAC of the chosen interface (used for ifconfig_ext1_mac in mfsbsd)
-	iface_mac=$(ip -o link show dev "${net_iface}" \
-		| awk -F'link/ether ' '/link\/ether/{print $2}' | awk '{print $1}')
-	[ -z "${iface_mac}" ] && exit_error "Cannot determine MAC of ${net_iface}"
+	# 6. MAC of the card (used for ifconfig_ext1_mac in mfsbsd)
+	iface_mac=$(card_mac "${net_card}")
+	[ -z "${iface_mac}" ] && exit_error "Cannot determine MAC of ${net_card}"
 
 	# 7. Sanity warnings
 	if [ "$ip" = "127.0.0.1" ] && [ "${ip_mode}" != "dhcp" ]; then
@@ -813,7 +1019,7 @@ __WARN__
 		bsd_iface="${BSD_IFACE}"
 		bsd_iface_src="given with -I"
 	else
-		bsd_iface=$(guess_bsd_iface "${net_iface}")
+		bsd_iface=$(guess_bsd_iface "${net_card}")
 		bsd_iface_src="guessed from the Linux driver, override with -I"
 	fi
 
@@ -823,35 +1029,106 @@ __WARN__
 		ip_gw_onlink=0
 		if [ -z "${bsd_iface}" ]; then
 			exit_error "The gateway ${ip_default} is outside ${ip}/${ip_mask_short}: MfsBSD needs a route through the interface for it.
-The FreeBSD name of ${net_iface} could not be guessed, pass it with -I (em0, igb0, ix0, vtnet0, ...). Nothing was changed."
+The FreeBSD name of ${net_card} could not be guessed, pass it with -I (em0, igb0, ix0, vtnet0, ...). Nothing was changed."
 		fi
 	fi
 
 	if [ "${ipv6_mode}" != "none" ] && [ -z "${bsd_iface}" ]; then
-		echo "WARNING: the FreeBSD name of ${net_iface} could not be guessed, IPv6 will not be configured in MfsBSD. Pass the name with -I." >&2
+		echo "WARNING: the FreeBSD name of ${net_card} could not be guessed, IPv6 will not be configured in MfsBSD. Pass the name with -I." >&2
 		ipv6_mode="none"
 	fi
 
 }
 
-check_free_space_boot() {
-
-	echo Checking the free space on the /boot partition
-
-	if grep -q ' /boot ' /proc/mounts; then
-		if [ "$(df -m /boot | awk '/\// {print $4;}')" -le "${NEED_FREE_SPACE}" ]; then
-			echo "No space in partition /boot!"
-			exit 1
-		fi
-	else
-		if grep -q ' / ' /proc/mounts; then
-			if [ "$(df -m / | awk '/\// {print $4;}')" -le "${NEED_FREE_SPACE}" ]; then
-				echo "No space in partition / !"
-				exit 1
-			fi
+make_password_hash() {
+	PASSWORD_HASH=""
+	if [ -n "${PASSWORD}" ]; then
+		PASSWORD_HASH=$(hash_password "${PASSWORD}")
+		if [ -z "${PASSWORD_HASH}" ]; then
+			echo "WARNING: neither openssl nor mkpasswd can make a SHA-512 hash: the password goes to the boot configuration as plain text." >&2
 		fi
 	fi
+}
 
+print_network_settings() {
+	echo "================ mfsbsd network config ================"
+	if [ "${net_card}" = "${net_iface}" ]; then
+		echo "  interface  : ${net_iface}"
+	else
+		echo "  interface  : ${net_iface} (network card ${net_card})"
+	fi
+	echo "  FreeBSD if : ${bsd_iface:-<unknown>} (${bsd_iface_src})"
+	echo "  MAC        : ${iface_mac}"
+	echo "  IPv4       : ${ip}/${ip_mask_short}"
+	echo "  IPv4 gw    : ${ip_default:-<none>}"
+	echo "  IPv4 mode  : ${ip_mode}"
+	echo "  IPv6       : ${ipv6_full:-<none>}"
+	echo "  IPv6 gw    : ${ipv6_default:-<none>}"
+	echo "  IPv6 mode  : ${ipv6_mode}"
+	echo "  DNS v4     : ${DNS_SERVERS_V4}"
+	echo "  DNS v6     : ${DNS_SERVERS_V6}"
+	echo "======================================================="
+	if [ "${ip_gw_onlink}" = "0" ]; then
+		echo "NOTE: the IPv4 gateway is outside the subnet, the route to it goes through ${bsd_iface}."
+	fi
+}
+
+check_free_space_boot() {
+
+	echo "Checking the free space on the /boot partition"
+
+	_free=$(df -Pm /boot | awk 'NR == 2 { print $4 }')
+	if [ "${_free:-0}" -lt "${NEED_FREE_SPACE}" ]; then
+		exit_error "Not enough room for the ISO in /boot: ${_free:-0} MB free, ${NEED_FREE_SPACE} MB needed (see -s)."
+	fi
+
+}
+
+check_iso_hash() {
+	ISO_HASH=$(printf '%s' "${ISO_HASH}" | tr 'A-F' 'a-f')
+	case "${ISO_HASH}" in
+	*[!0-9a-f]*) exit_error "-a needs an md5 sum: 32 hexadecimal digits." ;;
+	esac
+	[ "${#ISO_HASH}" -eq 32 ] || exit_error "-a needs an md5 sum: 32 hexadecimal digits."
+}
+
+ensure_tool() {
+	# Install command $1 (the package has the same name) if it is missing
+	command -v "$1" >/dev/null 2>&1 && return 0
+	echo "Installing $1"
+	if command -v apt-get >/dev/null 2>&1; then
+		# one dead repository is not a reason to stop
+		apt-get update || true
+		apt-get -y install "$1" || true
+	elif command -v yum >/dev/null 2>&1; then
+		yum -y install "$1" || true
+	fi
+	command -v "$1" >/dev/null 2>&1
+}
+
+ensure_wget() {
+	ensure_tool wget || exit_error "wget is needed and could not be installed. Install it and run the script again."
+}
+
+file_md5() {
+	md5sum "$1" | cut -d ' ' -f 1
+}
+
+download_image() {
+	# Usage: download_image <url> <destination>; checks the md5 sum as well.
+	# A file with a wrong sum never gets the final name.
+	# No ping probe here: ICMP is often filtered, and the host part of the URL
+	# may carry a port.
+	wget --tries=3 --timeout=30 -O "$2.part" "$1" || {
+		rm -f "$2.part"
+		exit_error "Can't download $1"
+	}
+	_md5=$(file_md5 "$2.part")
+	if [ "${_md5}" != "${ISO_HASH}" ]; then
+		rm -f "$2.part"
+		exit_error "md5 mismatch: ${ISO_HASH} expected, ${_md5} downloaded. The downloaded file was removed."
+	fi
+	mv -f "$2.part" "$2"
 }
 
 usage() {
@@ -868,6 +1145,8 @@ usage() {
 		        By default, the script auto-detects the interface that carries
 		        the default route under Linux. Use -i to override.
 		        This is the Linux name of the interface (ens3, eth0, ...).
+		        Behind a bridge or bond the network card is found by itself; if
+		        there are several, pass the one to use.
 		  -I :  FreeBSD name of that interface (em0, igb0, ix0, vtnet0, ...).
 		        IPv4 is bound to the card by its MAC address and does not need
 		        it. IPv6 and a gateway outside the subnet (/32) do: by default
@@ -878,7 +1157,7 @@ usage() {
 		  -p :  The user password to set in the Rescue ISO.
 		        By default, MfsBSD's password is 'mfsroot'.
 		        It is passed as a SHA-512 hash (needs openssl or mkpasswd).
-		  -s :  How much more do you need to check the availability of free disk space.
+		  -s :  Free space needed in /boot to download the ISO (110 by default).
 		        Supported suffixes are 'M' for MiB (by default) and 'G' for GiB.
 		  -S :  Force static config for both IPv4 and IPv6 (override auto-detection).
 		        Useful when Linux DHCP-leased the address but you want mfsbsd
@@ -886,13 +1165,20 @@ usage() {
 		  -U :  Force UEFI boot mode. By default, the boot mode is auto-detected.
 		        Under UEFI the script puts FreeBSD's loader.efi, the kernel and
 		        the memory disk on the EFI System Partition and GRUB chainloads
-		        the loader. If the ESP has no room for that (about 100 MB), GRUB
+		        the loader. GRUB of RHEL 7/8 cannot do that: there the firmware
+		        starts the loader, once (BootNext, with efibootmgr).
+		        If the ESP has no room for the files (about 100 MB), GRUB
 		        starts the kernel itself, as under BIOS ("kfreebsd").
 		        Secure Boot must be off in both cases.
 		  -v :  Show version
 
 	EOF
 }
+
+# install_mfsbsd_img_to_sda.sh takes the functions from this file
+if [ "${MFSBSD_FUNCTIONS_ONLY}" = "1" ]; then
+	return 0
+fi
 
 while getopts "a:DhSUvi:I:H:m:p:s:" flags; do
 	case "${flags}" in
@@ -957,6 +1243,8 @@ case "${NEED_FREE_SPACE}" in
 esac
 NEED_FREE_SPACE=$((NEED_FREE_SPACE * _space_mult))
 
+[ "$(id -u)" = "0" ] || exit_error "Run this script as root."
+
 # Detect boot mode (UEFI or BIOS)
 detect_boot_mode
 
@@ -968,6 +1256,10 @@ fi
 case "${BSD_IFACE}" in
 *[!a-z0-9]*) exit_error "Invalid FreeBSD interface name for -I: ${BSD_IFACE}" ;;
 esac
+
+if ! find_grub_config && [ "${BOOT_MODE}" = "bios" ]; then
+	exit_error "GRUB (update-grub, grub2-mkconfig or grub-mkconfig, with grub.cfg and ${GRUB_CONFIG}) not found. Nothing was changed."
+fi
 
 FILENAME_ISO=${MFSBSDISO##*/}
 
@@ -985,69 +1277,33 @@ if [ -z "${ISO_HASH}" ]; then
 fi
 
 [ -z "${ISO_HASH}" ] && exit_error "No checksum defined for ${FILENAME_ISO}. Use -a to provide one."
-
-check_free_space_boot
-
-apt-get update || yum makecache
-apt-get -y install wget || yum -y install wget
-
-mkdir -p "$DIR_ISO"
-cd "$DIR_ISO" || exit 1
-
-if [ ! -e "$FILENAME_ISO" ]; then
-	# No ping probe here: ICMP is often filtered, and the host part of the URL
-	# may carry a port. A partial download must not be left behind either.
-	wget --tries=3 --timeout=30 -O "${FILENAME_ISO}.part" "$MFSBSDISO" || {
-		rm -f "${FILENAME_ISO}.part"
-		exit_error "Can't download Rescue ISO from ${MFSBSDISO}"
-	}
-	mv "${FILENAME_ISO}.part" "$FILENAME_ISO"
-fi
-
-[ ! -e "$FILENAME_ISO" ] && exit_error "ISO image not found"
-if md5sum "$DIR_ISO"/"$FILENAME_ISO" | grep -q "${ISO_HASH}"; then
-	echo "md5 OK"
-else
-	exit_error "md5 mismatch"
-fi
+check_iso_hash
 
 # inserting network options
 # http://zajtcev.org/other/freebsd/install-freebsd-to-ovh-with-mfsbsd.html
 
 network_settings
 
-PASSWORD_HASH=""
-if [ -n "${PASSWORD}" ]; then
-	PASSWORD_HASH=$(hash_password "${PASSWORD}")
-	if [ -z "${PASSWORD_HASH}" ]; then
-		echo "WARNING: neither openssl nor mkpasswd can make a SHA-512 hash: the password goes to the GRUB configuration as plain text." >&2
+mkdir -p "$DIR_ISO"
+cd "$DIR_ISO" || exit 1
+
+if [ -f "$FILENAME_ISO" ] && [ "$(file_md5 "$FILENAME_ISO")" = "${ISO_HASH}" ]; then
+	echo "${DIR_ISO}/${FILENAME_ISO} is already here"
+else
+	if [ -e "$FILENAME_ISO" ]; then
+		echo "${DIR_ISO}/${FILENAME_ISO} has a wrong md5 sum, downloading it again"
 	fi
+	check_free_space_boot
+	ensure_wget
+	download_image "$MFSBSDISO" "$FILENAME_ISO"
 fi
+echo "md5 OK"
 
-echo "================ mfsbsd network config ================"
-echo "  interface  : ${net_iface}"
-echo "  FreeBSD if : ${bsd_iface:-<unknown>} (${bsd_iface_src})"
-echo "  MAC        : ${iface_mac}"
-echo "  IPv4       : ${ip}/${ip_mask_short}"
-echo "  IPv4 gw    : ${ip_default:-<none>}"
-echo "  IPv4 mode  : ${ip_mode}"
-echo "  IPv6       : ${ipv6_full:-<none>}"
-echo "  IPv6 gw    : ${ipv6_default:-<none>}"
-echo "  IPv6 mode  : ${ipv6_mode}"
-echo "  DNS v4     : ${DNS_SERVERS_V4}"
-echo "  DNS v6     : ${DNS_SERVERS_V6}"
-echo "======================================================="
-if [ "${ip_gw_onlink}" = "0" ]; then
-	echo "NOTE: the IPv4 gateway is outside the subnet, the route to it goes through ${bsd_iface}."
-fi
+make_password_hash
+print_network_settings
 
-# Remove previous MfsBSD entries if present
 MFSBSD_MARKER="# --- BEGIN MFSBSD ---"
 MFSBSD_MARKER_END="# --- END MFSBSD ---"
-if grep -q "${MFSBSD_MARKER}" "${GRUB_CONFIG}" 2>/dev/null; then
-	sed -i "/${MFSBSD_MARKER}/,/${MFSBSD_MARKER_END}/d" "${GRUB_CONFIG}"
-fi
-
 
 BOOT_ONCE=0
 if can_boot_once; then
@@ -1056,39 +1312,58 @@ fi
 
 RELOCATOR_FIX=""
 ESP_DIR=""
+START_WITH="" # what starts MfsBSD: grub or firmware
 if [ "${BOOT_MODE}" = "bios" ]; then
 	# Legacy BIOS: GRUB starts the kernel itself
 	make_fixed_relocator "${DIR_ISO}"
 	write_grub_kfreebsd "${DIR_ISO}/${FILENAME_ISO}"
+	START_WITH="grub"
 	echo "GRUB config written (kfreebsd, BIOS mode)"
 elif [ -d /sys/firmware/efi ] && find_esp_mount &&
 	install_efi_boot_files "${DIR_ISO}/${FILENAME_ISO}"; then
 	# UEFI: FreeBSD's own loader from the ESP
-	write_grub_chainload "/EFI/mfsbsd/loader.efi"
-	echo "GRUB config written (loader.efi, UEFI mode)"
-elif ensure_efi_grub_modules; then
+	if [ -n "${GRUB_MKCONFIG}" ] && ! grub_rejects_loader; then
+		write_grub_chainload "/EFI/mfsbsd/loader.efi"
+		START_WITH="grub"
+		echo "GRUB config written (loader.efi, UEFI mode)"
+	elif efi_boot_next; then
+		START_WITH="firmware"
+	else
+		remove_efi_boot_files
+	fi
+fi
+if [ -z "${START_WITH}" ] && [ -n "${GRUB_MKCONFIG}" ] && ensure_efi_grub_modules; then
 	# UEFI without room on the ESP: GRUB starts the kernel itself
 	echo "Using kfreebsd method for UEFI boot"
 	write_grub_kfreebsd "${DIR_ISO}/${FILENAME_ISO}"
+	START_WITH="grub"
 	echo "GRUB config written (kfreebsd, UEFI mode)"
-else
-	exit_error "MfsBSD cannot be started under UEFI here: the boot files do not fit on the ESP and GRUB has no bsd module (kfreebsd). Nothing was changed."
 fi
 
-# Generating the correct GRUB config
-if command -v update-grub >/dev/null 2>&1; then
-	update-grub
-elif command -v grub2-mkconfig >/dev/null 2>&1; then
-	grub2-mkconfig -o /boot/grub2/grub.cfg
-else
-	exit_error "Neither update-grub nor grub2-mkconfig found"
-fi
-
-if [ "${BOOT_ONCE}" = "1" ]; then
-	"$(grub_tool editenv)" "${GRUB_DIR}/grubenv" set mfsbsd_once=1
-	echo "MfsBSD will be started once: the boot after that returns to Linux."
-else
-	echo "MfsBSD is now the default GRUB entry (GRUB cannot write its environment block here, so not just once)."
-fi
+case "${START_WITH}" in
+firmware)
+	# An entry of an earlier run must not start MfsBSD again after this one
+	if [ -n "${GRUB_MKCONFIG}" ] && drop_grub_entry; then
+		make_grub_config
+	fi
+	echo "MfsBSD will be started once by the UEFI firmware (BootNext): the boot after that returns to Linux."
+	;;
+grub)
+	drop_efi_boot_entries
+	make_grub_config
+	if [ "${BOOT_ONCE}" = "1" ]; then
+		"$(grub_tool editenv)" "${GRUB_DIR}/grubenv" set mfsbsd_once=1
+		echo "MfsBSD will be started once: the boot after that returns to Linux."
+	else
+		echo "MfsBSD is now the default GRUB entry (GRUB cannot write its environment block here, so not just once)."
+	fi
+	;;
+*)
+	if [ -n "${GRUB_MKCONFIG}" ] && drop_grub_entry; then
+		make_grub_config
+	fi
+	exit_error "MfsBSD cannot be started under UEFI here: neither from the ESP nor by GRUB, which has no bsd module (kfreebsd). The boot configuration has no MfsBSD entry, the ISO is in ${DIR_ISO}."
+	;;
+esac
 
 echo reboot!

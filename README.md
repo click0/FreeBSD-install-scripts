@@ -16,7 +16,7 @@ Here is a set of scripts intended for a guaranteed installation of the FreeBSD O
 For installation, a standard MfsBSD image is used, where there is a `tmux` application and `root/mfsroot` accesses.  
 We do not need the FreeBSD archives in the image, we will download them separately from our own or public http server.  
 Access to the new system, if no new password was specified in the arguments, after running `gozfs.sh` - `root/mfsroot123`.  
-MfsBSD does **NOT** support IPv6.
+By itself MfsBSD sets up only IPv4 with DHCP. `install_mfsbsd_iso.sh` also passes a static IPv4 address, a gateway outside the subnet (`/32`) and IPv6 to it.
 
 ### Usage strategies
 ***
@@ -180,6 +180,14 @@ MfsBSD does **NOT** support IPv6.
     ```
     # sh install_mfsbsd_iso.sh [-DhSUv] [-m url_iso -a md5_iso] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD'] [-s need_free_space]
     ```
+
+    - The network settings are taken from the running Linux. Check the table that the script prints before you reboot.
+    - MfsBSD is started once: the reboot after that returns to Linux. To cancel the start before the reboot (on RHEL-like systems `grub2-editenv` and `/boot/grub2/grubenv`):
+
+            grub-editenv /boot/grub/grubenv unset mfsbsd_once
+
+    - If the network of Linux goes through a bridge or a bond, the script finds the network card itself. If there are several cards, choose one with `-i`. If the network goes through a tagged VLAN, the script stops: MfsBSD would have no network.
+    - UEFI: Secure Boot must be off. GRUB of RHEL 8 and its clones cannot start the FreeBSD loader, there the firmware of the server does it, also once (with `efibootmgr`). To cancel the start: `efibootmgr -N`.
 
 - other scripts without arguments
 
