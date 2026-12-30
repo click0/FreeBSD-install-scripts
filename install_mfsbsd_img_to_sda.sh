@@ -309,10 +309,13 @@ copy_tools() {
 	# A program names its dynamic loader by a path on the disk. In the copies it
 	# is replaced by "ram/ld", which is taken from the current directory. To run
 	# the loader itself ("ld-linux.so.2 ram/dd") is not enough: dd, md5sum and
-	# sleep of Ubuntu 26.04 refuse to start that way.
+	# sleep of Ubuntu 26.04 (uutils) refuse to start that way. Their dd cannot
+	# read a disk past the cache either, so the GNU ones are taken, which are
+	# there too, as gnudd and so on.
 	mkdir ram
 	for _p in sh dd md5sum sleep; do
-		_f=$(readlink -f "$(command -v "${_p}")")
+		_f=$(command -v "gnu${_p}" || command -v "${_p}")
+		_f=$(readlink -f "${_f}")
 		cp "${_f}" "ram/${_p}" || return 1
 		for _l in $(ldd "${_f}" 2>/dev/null | sed -n 's/.*=> *\(\/[^ ]*\).*/\1/p'); do
 			cp "${_l}" ram/ || return 1
@@ -634,7 +637,7 @@ if [ "${KEEP_SETTINGS}" = "0" ]; then
 	print_network_settings
 fi
 IMG_SUM=$(md5sum <"${IMG}" | cut -d ' ' -f 1)
-copy_tools || exit_error "The programs for writing do not start from the memory. Nothing was changed."
+copy_tools || exit_error "The programs for the last step (sh, dd, md5sum, sleep) do not work from the memory. Nothing was changed."
 
 echo
 echo "Image: ${FILENAME_IMG}"
