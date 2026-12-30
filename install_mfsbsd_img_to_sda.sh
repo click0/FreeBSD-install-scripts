@@ -9,6 +9,10 @@
 # Meant for systems without GRUB, such as the rescue system of a hosting
 # provider; where GRUB is there, install_mfsbsd_iso.sh is the safer way.
 #
+# If Linux is on a software RAID, the image goes to the disk of the RAID that is
+# the first one for the BIOS. The other disks get a boot code that starts the
+# system on that disk, or the BIOS could still start the old Linux from them.
+#
 # source:
 # https://forums.freebsd.org/threads/installing-freebsd-in-hetzner.85399/post-575112
 
@@ -25,13 +29,15 @@ MFSBSD_FUNCTIONS_ONLY=1
 # shellcheck source=install_mfsbsd_iso.sh
 . "${LIB}"
 
-version_script="2.3"
+version_script="2.4"
 
 URL_IMG="https://mfsbsd.vx.sk/files/images/14/amd64/mfsbsd-14.2-RELEASE-amd64.img"
 DISK=""
 KEEP_SETTINGS=0
 ASSUME_YES=0
 RAM_DIR=""
+RAID_PEERS="" # the other disks of the software RAID that DISK belongs to
+PEERS=""      # those of them that get the boot code for the BIOS
 
 usage_img() {
 	cat <<-EOF_USAGE
@@ -42,7 +48,10 @@ usage_img() {
 
 		  -a :  Checksum of the image: md5 or sha256. Known for the standard ones.
 		  -d :  Disk to write to (sda, vda, nvme0n1, /dev/disk/by-id/...).
-		        Can be left out if there is only one disk.
+		        Can be left out if there is only one disk, or if Linux is on
+		        a software RAID: then it is the first disk of the RAID in the
+		        order of the BIOS. The other disks of the RAID get a boot code
+		        that starts MfsBSD from this one.
 		  -D :  Force DHCP/SLAAC for both IPv4 and IPv6 (override auto-detection).
 		  -h :  Show help
 		  -H :  Set the hostname of the host. The default value is 'YOURHOSTNAME'.
@@ -95,9 +104,143 @@ describe_disk() {
 	echo "$1, $(($(cat "${_sys}/size") / 2097152)) GB${_model:+, ${_model}}${_used:+, in use: ${_used% }}"
 }
 
+disks_below() (
+	# Print the disks that block device $1 is on. Usage: disks_below md0
+	if [ -n "$(ls "/sys/class/block/$1/slaves" 2>/dev/null)" ]; then
+		for _s in "/sys/class/block/$1/slaves"/*; do
+			disks_below "${_s##*/}"
+		done
+	elif [ -e "/sys/class/block/$1/partition" ]; then
+		_d=$(readlink -f "/sys/class/block/$1/..")
+		echo "${_d##*/}" | tr '!' '/'
+	else
+		echo "$1" | tr '!' '/'
+	fi
+)
+
+md_arrays() {
+	# Print "<array> <disk> <disk> ..." for every software RAID of Linux. A RAID
+	# of the firmware (Intel, DDF) is left out: its disks are one disk for the
+	# BIOS. Its metadata are "external" for Linux.
+	for _a in /sys/block/md*; do
+		case "$(cat "${_a}/md/metadata_version" 2>/dev/null)" in
+		'' | external*) continue ;;
+		esac
+		# shellcheck disable=SC2046
+		echo "${_a##*/}" $(disks_below "${_a##*/}" | sort -u)
+	done
+	# An array that is not running, as it may be in a rescue system. Its parts
+	# have the same UUID.
+	for _part in $(blkid -c /dev/null -t TYPE=linux_raid_member -o device 2>/dev/null); do
+		[ -z "$(ls "/sys/class/block/${_part##*/}/holders" 2>/dev/null)" ] || continue
+		echo "$(blkid -c /dev/null -o value -s UUID "${_part}") $(disks_below "${_part##*/}")"
+	done | sort -u | awk '{ d[$1] = d[$1] " " $2 } END { for (u in d) print u d[u] }'
+}
+
+raid_disks_with() {
+	# Print the disks of all arrays that disk $1 belongs to, with this disk
+	md_arrays | awk -v d="$1" '{ for (i = 2; i <= NF; i++) if ($i == d) for (k = 2; k <= NF; k++) print $k }' | sort -u
+}
+
+raid_of_system() {
+	# Print the disks of the software RAID that Linux is on. In a rescue system,
+	# print the disks of the only RAID that the server has.
+	for _m in / /boot; do
+		_dev=$(awk -v m="${_m}" '$2 == m && $1 ~ "^/dev/" { d = $1 } END { print d }' /proc/mounts)
+		_dev=$(readlink -f "${_dev:-/}")
+		[ -b "${_dev}" ] || continue
+		for _n in $(disks_below "${_dev##*/}"); do
+			raid_disks_with "${_n}"
+		done | sort -u
+		return 0
+	done
+	_first=$(md_arrays | awk 'NR == 1 { print $2 }')
+	[ -n "${_first}" ] || return 0
+	_set=$(raid_disks_with "${_first}")
+	for _n in $(md_arrays | cut -s -d ' ' -f 2-); do
+		echo "${_set}" | grep -qx "${_n}" || return 0
+	done
+	echo "${_set}"
+}
+
+efi_boot_disks() {
+	# Print the disks of the UEFI boot entries in the order of the firmware, then
+	# the one that this system was started from
+	_vars=/sys/firmware/efi/efivars
+	_guid=8be4df61-93ca-11d2-aa0d-00e098032b8c
+	for _v in BootOrder BootCurrent; do
+		# 4 bytes of attributes, then the numbers of the entries
+		od -An -v -j 4 -t x1 "${_vars}/${_v}-${_guid}" 2>/dev/null |
+			tr -s ' ' '\n' | sed '/^$/d' | paste -d ' ' - - |
+			while read -r _lo _hi; do
+				# the partition in the entry: node 04 01, 42 bytes long, its number,
+				# start and size, then its GUID, then "GPT, GUID"
+				_id=$(od -An -v -t x1 "${_vars}/Boot$(echo "${_hi}${_lo}" | tr 'a-f' 'A-F')-${_guid}" 2>/dev/null |
+					tr -d ' \n' | sed -n 's/.*04012a00.\{40\}\(.\{32\}\)0202.*/\1/p' |
+					awk '{ print substr($0, 7, 2) substr($0, 5, 2) substr($0, 3, 2) substr($0, 1, 2) "-" substr($0, 11, 2) substr($0, 9, 2) "-" substr($0, 15, 2) substr($0, 13, 2) "-" substr($0, 17, 4) "-" substr($0, 21) }')
+				_dev=$(readlink -f "/dev/disk/by-partuuid/${_id:-none}" || true)
+				if [ -b "${_dev}" ]; then disks_below "${_dev##*/}"; fi
+			done
+	done
+	return 0
+}
+
+edd_first_disk() {
+	# Print which of the disks "$@" is the first one of the BIOS (number 0x80).
+	# The BIOS tells that to a kernel that was started from the network or by
+	# syslinux. GRUB skips this step, then there is nothing to read here.
+	modprobe edd 2>/dev/null || true
+	_edd=/sys/firmware/edd/int13_dev80
+	[ -d "${_edd}" ] || return 0
+	_sig=$(cat "${_edd}/mbr_signature" 2>/dev/null || true)
+	_pci=$(readlink -f "${_edd}/pci_dev" 2>/dev/null || true)
+	_found=""
+	for _n in "$@"; do
+		_id=0x$(od -An -v -j 440 -N 4 -t x4 "/dev/${_n}" | tr -d ' ')
+		if [ "${_id}" = "${_sig}" ] && [ "${_id}" != "0x00000000" ]; then
+			_found="${_found} ${_n}"
+		fi
+	done
+	if [ -z "${_found}" ] && [ -n "${_pci}" ]; then
+		for _n in "$@"; do
+			case "$(readlink -f "/sys/block/$(echo "${_n}" | tr '/' '!')")" in
+			"${_pci}"/*) _found="${_found} ${_n}" ;;
+			esac
+		done
+	fi
+	# two disks with the same signature or on the same controller say nothing
+	[ "$(echo "${_found}" | wc -w)" -ne 1 ] || echo "${_found# }"
+}
+
+first_disk() {
+	# Set DISK to that of the disks "$@" which the BIOS starts first
+	FIRST_BY="the UEFI boot entries"
+	for _n in $(efi_boot_disks); do
+		for DISK in "$@"; do
+			[ "${_n}" != "${DISK}" ] || return 0
+		done
+	done
+	FIRST_BY="the disk list of the BIOS"
+	DISK=$(edd_first_disk "$@")
+	[ -z "${DISK}" ] || return 0
+	FIRST_BY="the order of the controllers and ports: the firmware does not name its first disk"
+	DISK=$(for _n in "$@"; do
+		echo "$(readlink -f "/sys/block/$(echo "${_n}" | tr '/' '!')") ${_n}"
+	done | sort -V | awk 'NR == 1 { print $NF }')
+}
+
 choose_disk() {
 	# Set DISK to the name of the disk (without /dev/) and check it
 	_disks=$(list_disks)
+	if [ -z "${DISK}" ] && [ "$(echo "${_disks}" | wc -w)" -gt 1 ]; then
+		_raid=$(raid_of_system)
+		if [ -n "${_raid}" ]; then
+			# shellcheck disable=SC2086
+			first_disk ${_raid}
+			echo "Software RAID on $(echo "${_raid}" | tr '\n' ' ')"
+			echo "MfsBSD goes to ${DISK}, the first one in ${FIRST_BY}"
+		fi
+	fi
 	if [ -z "${DISK}" ]; then
 		if [ "$(echo "${_disks}" | wc -w)" -ne 1 ]; then
 			echo "Choose the disk with -d. There are:" >&2
@@ -127,6 +270,152 @@ choose_disk() {
 	if command -v zpool >/dev/null 2>&1 && zpool status -LP 2>/dev/null | grep -q "/dev/${DISK}"; then
 		exit_error "${DISK} belongs to an imported ZFS pool. Do this from a rescue system. Nothing was changed."
 	fi
+	RAID_PEERS=$(raid_disks_with "${DISK}" | grep -vx "${DISK}" | tr '\n' ' ')
+	RAID_PEERS="${RAID_PEERS% }"
+}
+
+prepare_peers() {
+	# Prepare the boot code for the other disks of the RAID, see raid_boot/ in
+	# the repository. Nothing is written to them yet.
+	[ -n "${RAID_PEERS}" ] || return 0
+	chain_mbr >chain.mbr 2>/dev/null || true
+	chain_efi >chain.efi 2>/dev/null || true
+	if [ "$(cat chain.mbr chain.efi | sha256sum | cut -d ' ' -f 1)" != "${CHAIN_SUM}" ]; then
+		exit_error "The boot code for the RAID in this script is damaged, download the script again. Nothing was changed."
+	fi
+	[ ! -d /sys/firmware/efi ] || return 0
+
+	# BIOS: the first 440 bytes of the disk. They find DISK by its signature.
+	_sig=$(od -An -N 4 -t x4 /dev/urandom | tr -d ' ')
+	_sig=$((0x${_sig} | 1))
+	le "${_sig}" 4 | dd of="${IMG}" bs=1 seek=440 conv=notrunc 2>/dev/null
+	_i=0
+	for _n in ${RAID_PEERS}; do
+		_sys="/sys/block/$(echo "${_n}" | tr '/' '!')"
+		if [ "$(cat "${_sys}/queue/logical_block_size")" != "512" ] ||
+			[ "$(od -An -j 510 -N 2 -t x1 "/dev/${_n}" | tr -d ' ')" != "55aa" ]; then
+			echo "${_n} is not a disk that the BIOS can start from, it is left as it is"
+			continue
+		fi
+		_i=$((_i + 1))
+		dd if="/dev/${_n}" of="peer${_i}" bs=4096 count=1 2>/dev/null
+		{
+			head -c 436 chain.mbr
+			le "${_sig}" 4
+		} | dd of="peer${_i}" bs=1 conv=notrunc 2>/dev/null
+		[ "$(wc -c <"peer${_i}")" -eq 4096 ] || exit_error "The boot code for ${_n} could not be prepared. Nothing was changed."
+		PEERS="${PEERS} ${_n}"
+	done
+}
+
+arrays_of_disk() {
+	# Print the running arrays that DISK belongs to
+	for _a in $(md_arrays | awk -v d="${DISK}" '{ for (i = 2; i <= NF; i++) if ($i == d) { print $1; next } }'); do
+		[ ! -d "/sys/block/${_a}/md" ] || echo "${_a}"
+	done
+}
+
+can_leave() {
+	# Can array $1 go on without one of its disks? Not if it is not complete or
+	# is being synchronized. RAID 0 never can, it has none of these files.
+	[ "$(cat "/sys/block/$1/md/degraded" "/sys/block/$1/md/sync_action" 2>/dev/null | tr '\n' ' ')" = "0 idle " ]
+}
+
+leave_raid() {
+	# Take DISK out of its arrays. Linux goes on from the other disks, and the
+	# kernel does not write to this one any more.
+	[ -n "${RAID_PEERS}" ] || return 0
+	_stay=""
+	for _a in $(arrays_of_disk); do
+		for _s in "/sys/block/${_a}/md"/dev-*; do
+			disks_below "${_s##*/dev-}" | grep -qx "${DISK}" || continue
+			if can_leave "${_a}" && echo faulty 2>/dev/null >"${_s}/state"; then
+				_i=0
+				while [ -e "${_s}" ] && [ "${_i}" -lt 20 ]; do
+					echo remove 2>/dev/null >"${_s}/state" || sleep 0.5
+					_i=$((_i + 1))
+				done
+			fi
+			[ ! -e "${_s}" ] || _stay="${_stay} ${_a}"
+		done
+	done
+	[ -z "${_stay}" ] || echo "${DISK} stays in${_stay}: the array needs it"
+}
+
+efi_partitions() {
+	# Print the EFI partitions of disk $1
+	for _p in "/sys/block/$1"/*/partition; do
+		[ -e "${_p}" ] || continue
+		_num=$(cat "${_p}")
+		_p="${_p%/partition}"
+		_p="${_p##*/}"
+		# lsblk takes the type from udev, which may not work in a rescue system
+		_type=$(lsblk -dnro PARTTYPE "/dev/${_p}" 2>/dev/null || true)
+		[ -n "${_type}" ] || _type=$(sfdisk --part-type "/dev/$1" "${_num}" 2>/dev/null || true)
+		case "$(echo "${_type}" | tr 'A-F' 'a-f')" in
+		c12a7328-f81f-11d2-ba4b-00a0c93ec93b | 0xef | ef) echo "${_p}" ;;
+		esac
+	done
+}
+
+put_efi_peers() {
+	# UEFI: put the boot program into the EFI partitions of the other disks, in
+	# the place of GRUB. The old loader stays there as linux.efi: it is started
+	# if there is no disk with the system.
+	[ -n "${RAID_PEERS}" ] && [ -d /sys/firmware/efi ] || return 0
+	mkdir -p esp
+	_done=""
+	for _n in ${RAID_PEERS}; do
+		_parts=$(efi_partitions "${_n}")
+		[ -n "${_parts}" ] || echo "${_n} has no EFI partition, UEFI cannot start from it"
+		for _p in ${_parts}; do
+			# an EFI partition on RAID 1: the filesystem is on the array
+			for _h in "/sys/class/block/${_p}/holders"/md*; do
+				[ ! -e "${_h}" ] || _p="${_h##*/}"
+			done
+			case " ${_done} " in *" ${_p} "*) continue ;; esac
+			_done="${_done} ${_p}"
+			_dir=$(awk -v d="/dev/${_p}" '$1 == d { print $2; exit }' /proc/mounts)
+			_own=""
+			if [ -z "${_dir}" ]; then
+				_dir="${RAM_DIR}/esp"
+				if mount -t vfat "/dev/${_p}" "${_dir}" 2>/dev/null; then _own=1; else _dir=/nonexistent; fi
+			fi
+			if put_chain_efi "${_dir}/EFI"; then
+				echo "${_n}: its EFI partition (${_p}) starts the system on ${DISK} now"
+			else
+				echo "WARNING: the EFI partition ${_p} of ${_n} could not be changed: choose ${DISK} in the UEFI menu if the old Linux starts." >&2
+			fi
+			sync
+			[ -z "${_own}" ] || umount "${_dir}"
+		done
+	done
+}
+
+put_chain_efi() {
+	# Usage: put_chain_efi /directory/EFI
+	[ -d "${1%/*}" ] && mkdir -p "$1/BOOT" 2>/dev/null || return 1
+	for _d in "$1"/*/; do
+		for _f in grubx64.efi grub.efi systemd-bootx64.efi; do
+			swap_loader "${_d}${_f}" || return 1
+		done
+	done
+	# The loader for a disk without a boot entry. If it is shim, it starts one of
+	# those above, itself or through fbx64.efi.
+	if [ ! -e "$1/BOOT/BOOTX64.EFI" ]; then
+		cp chain.efi "$1/BOOT/BOOTX64.EFI" || return 1
+	elif [ "$(tr -d '\000' <"$1/BOOT/BOOTX64.EFI" | grep -ac 'mmx64\.efi\|MokManager')" = "0" ]; then
+		swap_loader "$1/BOOT/BOOTX64.EFI" || return 1
+	fi
+}
+
+swap_loader() {
+	# Put the boot program in the place of loader $1, the old one is linux.efi
+	[ -e "$1" ] || return 0
+	if ! grep -aqs 'click0 chain' "$1"; then
+		mv -f "$1" "${1%/*}/linux.efi" || return 1
+	fi
+	cp chain.efi "$1" && cmp -s chain.efi "$1"
 }
 
 le() {
@@ -349,6 +638,21 @@ copy_tools() {
 			}
 		}
 
+		# The other disks of the RAID get their boot code only now, when the disk
+		# with the system is ready
+		boot_code_for_peers() {
+			_i=0
+			for _peer in ${PEERS}; do
+				_i=$((_i + 1))
+				ram/dd if="peer${_i}" of="/dev/${_peer}" bs=4096 count=1 conv=notrunc,fsync 2>/dev/null
+				if [ "$(ram/dd if="/dev/${_peer}" bs=4096 count=1 iflag=direct 2>/dev/null | ram/md5sum)" = "$(ram/md5sum <"peer${_i}")" ]; then
+					echo "${_peer} starts the system on ${DISK} now"
+				else
+					echo "WARNING: ${_peer} did not get its boot code: choose ${DISK} in the BIOS if the old Linux starts." >&2
+				fi
+			done
+		}
+
 		if [ "$1" = "check" ]; then
 			ram/sleep 0 && [ "$(sum mfsbsd.img)" = "${IMG_SUM}" ]
 			exit
@@ -357,6 +661,7 @@ copy_tools() {
 		for _try in 1 2 3; do
 			ram/dd if=mfsbsd.img of="/dev/${DISK}" bs=1M conv=fsync 2>/dev/null
 			if [ "$(sum "/dev/${DISK}" iflag=direct)" = "${IMG_SUM}" ]; then
+				boot_code_for_peers
 				echo "Written and checked. The server restarts now, this connection will be lost."
 				ram/sleep 2
 				# nothing may have been written to the disk meanwhile
@@ -372,7 +677,7 @@ copy_tools() {
 		exit 1
 	EOF_WRITE
 	LC_ALL=C # no locale files from the disk
-	export LC_ALL IMG_BLOCKS IMG_SUM DISK
+	export LC_ALL IMG_BLOCKS IMG_SUM DISK PEERS
 	LD_LIBRARY_PATH=ram ram/sh ram/write.sh check || return 1
 	# the written disk is read past the cache, in blocks of both sizes
 	for _bs in 1048576 4096; do
@@ -390,6 +695,8 @@ stop_writes() {
 	# from it nor the swap.
 	trap '' HUP INT TERM PIPE # a lost ssh connection must not stop this
 	swapoff -a || exit_error "The swap cannot be turned off: there is not enough free memory. Nothing was written to ${DISK}."
+	leave_raid
+	put_efi_peers
 	sync
 	echo u >/proc/sysrq-trigger # all filesystems become read-only
 	_i=0
@@ -412,7 +719,15 @@ stop_writes() {
 			blockdev --setro "${_dev}" || true
 		fi
 	done
-	sleep 2 # software RAID writes its state a moment later
+	sleep 2
+	# If the disk could not leave its array, the array writes its state a moment
+	# later, and its bitmap up to three times every 5 seconds
+	for _h in "${SYS_DISK}"/holders/md* "${SYS_DISK}"/*/holders/md*; do
+		if [ -e "${_h}" ]; then
+			sleep 14
+			break
+		fi
+	done
 }
 
 # The boot code of FreeBSD 15.2 for make_iso_bootable: /boot/pmbr (440 bytes) and
@@ -548,6 +863,40 @@ boot_code() {
 	EOF_CODE
 }
 
+# The boot code for the other disks of a software RAID. The sources and the
+# script that builds them are in raid_boot/, build.sh prints this sum.
+CHAIN_SUM="e0ec339255f68448c4dac769206df2c177718302deebe0ccc8085dcb8f65eba7"
+chain_mbr() {
+	base64 -d <<-EOF_CODE | gzip -dc
+		H4sIAAAAAAAC//tleKDvwh6Gmr4bfQd+/9nHULOfgW0nA+Pnpa/k2BgY9u1he9HOsKnhhQ9DEXfawh21adZsW9hLTP4davjVX/YSKGHMUCTSYMdQ
+		w1DCu4+FfT9L7U4ehs/LSoUgKh7s+8H2wo3hrMSX13/3fWB7Yc3wCqiU4RibADvzcTYRdgGG42xi7IwM+0TYtzgFnRWOKuYzeAKi//EJsJfe/Xm4
+		0e5fbeiqUqYfh38eDlrTcqCEcwvfbnaGswKvP0UdDnL0dFFIySzOtlLIyc/PzsxLV0jLL1IoyUgFiyqUZ5ZkgHnFlcUlqbl6enoKDGn5pXkpvFwM
+		efklCjB2ck5mcraBQnJGYmYew4QJEwQYGBlAzhyswNfJLRgAtf94q7gBAAA=
+	EOF_CODE
+}
+chain_efi() {
+	base64 -d <<-EOF_CODE | gzip -dc
+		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
+	EOF_CODE
+}
+
 while getopts "a:d:DhkSvyH:i:I:m:p:" flags; do
 	case "${flags}" in
 	a) ISO_HASH="${OPTARG}" ;;
@@ -636,6 +985,7 @@ if [ "${KEEP_SETTINGS}" = "0" ]; then
 		exit_error "The settings could not be written into the image: its /boot/loader.conf was not found or is too short. With -k the image is used as it is. Nothing was changed."
 	print_network_settings
 fi
+prepare_peers
 IMG_SUM=$(md5sum <"${IMG}" | cut -d ' ' -f 1)
 copy_tools || exit_error "The programs for the last step (sh, dd, md5sum, sleep) do not work from the memory. Nothing was changed."
 
@@ -647,6 +997,14 @@ if [ "${KEEP_SETTINGS}" = "0" ] && [ -z "${PASSWORD}" ] && ! grep -q '^mfsbsd\.r
 fi
 echo
 echo "ALL DATA ON ${DISK} WILL BE LOST, and the server will restart at once."
+if [ -n "${RAID_PEERS}" ]; then
+	echo "The other disks of the software RAID (${RAID_PEERS}) stay as they are, but they"
+	echo "will start the system on ${DISK} instead of the old Linux."
+	for _a in $(arrays_of_disk); do
+		can_leave "${_a}" ||
+			echo "WARNING: ${_a} cannot go on without ${DISK} now: its data will be lost on the other disks too." >&2
+	done
+fi
 if [ "${ASSUME_YES}" = "0" ]; then
 	printf 'Type the name of the disk (%s) to go on: ' "${DISK}"
 	_answer=""
