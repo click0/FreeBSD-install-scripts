@@ -4,7 +4,7 @@ Here is a set of scripts intended for a guaranteed installation of the FreeBSD O
 ### Set composition
 ***
 - `gozfs.sh` - script to install FreeBSD on ZFS. Block size is selected via `-a` (`512b`, `4k` (default) or `8k`).
-- `install_mfsbsd_img_to_sda.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) .img _to a running_ Linux system on the first HDD (with non-guaranteed results)
+- `install_mfsbsd_img_to_sda.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) .img over a whole disk of a running Linux system: for a rescue Linux and for systems without GRUB. **It erases the disk**
 - `install_mfsbsd_iso.sh` - script to write [MfsBSD](https://mfsbsd.vx.sk) ISO _on a running_ Linux system
 - `mfsbsd_repack.sh` - script for repacking the MfsBSD image with the addition of network settings.
 - `zfsnetkey` - rc script that unlocks the encrypted dataset with a passphrase from the network. Optional, not installed by `gozfs.sh`.
@@ -16,7 +16,7 @@ Here is a set of scripts intended for a guaranteed installation of the FreeBSD O
 For installation, a standard MfsBSD image is used, where there is a `tmux` application and `root/mfsroot` accesses.  
 We do not need the FreeBSD archives in the image, we will download them separately from our own or public http server.  
 Access to the new system, if no new password was specified in the arguments, after running `gozfs.sh` - `root/mfsroot123`.  
-By itself MfsBSD sets up only IPv4 with DHCP. `install_mfsbsd_iso.sh` also passes a static IPv4 address, a gateway outside the subnet (`/32`) and IPv6 to it.
+By itself MfsBSD sets up only IPv4 with DHCP. `install_mfsbsd_iso.sh` and `install_mfsbsd_img_to_sda.sh` also pass a static IPv4 address, a gateway outside the subnet (`/32`) and IPv6 to it.
 
 ### Usage strategies
 ***
@@ -188,6 +188,22 @@ By itself MfsBSD sets up only IPv4 with DHCP. `install_mfsbsd_iso.sh` also passe
 
     - If the network of Linux goes through a bridge or a bond, the script finds the network card itself. If there are several cards, choose one with `-i`. If the network goes through a tagged VLAN, the script stops: MfsBSD would have no network.
     - UEFI: Secure Boot must be off. GRUB of RHEL 8 and its clones cannot start the FreeBSD loader, there the firmware of the server does it, also once (with `efibootmgr`). To cancel the start: `efibootmgr -N`.
+
+- `install_mfsbsd_img_to_sda.sh`
+
+        wget https://raw.githubusercontent.com/click0/FreeBSD-install-scripts/master/install_mfsbsd_iso.sh
+        wget https://raw.githubusercontent.com/click0/FreeBSD-install-scripts/master/install_mfsbsd_img_to_sda.sh
+        sh install_mfsbsd_img_to_sda.sh -d sda -p 'my_new_pass'
+    Full syntax:
+    ```
+    # sh install_mfsbsd_img_to_sda.sh [-DhkSvy] [-d disk] [-m url_img -a md5_img] [-H your_hostname] [-i network_iface] [-I freebsd_iface] [-p 'myPassW0rD']
+    ```
+    - **Everything on the disk is lost.** The script shows the disk and asks to type its name, `-y` turns the question off. Then it writes the image, compares the disk with it and restarts the server at once.
+    - `-d` can be left out if the server has only one disk. If there are several, choose the disk the server starts from.
+    - The second file is needed in the same directory: the scripts share the functions.
+    - The network settings and the password are written into the image. Your own image with ready settings is written as it is with `-k`.
+    - MfsBSD stays on the disk and starts after every reboot, until you install FreeBSD with `gozfs.sh`.
+    - UEFI: Secure Boot must be off. Disks with 4096-byte sectors are not supported.
 
 - other scripts without arguments
 
