@@ -7,7 +7,7 @@
 
 script_type="self-contained"
 # shellcheck disable=SC2034
-version_script="1.33"
+version_script="1.34"
 
 set -e
 
@@ -214,6 +214,26 @@ make_fixed_relocator() {
 		return 0
 	done
 	return 0
+}
+
+make_fixed_bsd() {
+	# GRUB tells a 64-bit FreeBSD kernel that its type is "elf64 kernel".
+	# FreeBSD 15 looks for "elf kernel" only and resets the machine at once
+	# ("unable to find kernel metadata", too early to be seen). Earlier
+	# releases know both names.
+	# As above, the installed GRUB is left alone: a copy of bsd.mod with the
+	# other name (shorter, the rest is filled with zeros) is put next to the ISO.
+	# Usage: make_fixed_bsd /directory/of/GRUB/modules /directory/for/the/copy
+	BSD_FIX=""
+	[ -f "$1/bsd.mod" ] || return 0
+	_off=$(LC_ALL=C grep -abo 'elf64 kernel' "$1/bsd.mod" | cut -d : -f 1) || true
+	case "${_off}" in
+	'' | *[!0-9]*) return 0 ;; # not there, or not just once
+	esac
+	cp "$1/bsd.mod" "$2/bsd.mod"
+	printf 'elf kernel\000\000' | dd of="$2/bsd.mod" bs=1 seek="${_off}" conv=notrunc 2>/dev/null
+	BSD_FIX="$2/bsd.mod"
+	echo "GRUB cannot start FreeBSD 15 with $1/bsd.mod: using the corrected copy ${BSD_FIX}"
 }
 
 ensure_efi_grub_modules() {
@@ -737,9 +757,9 @@ ${MFSBSD_MARKER}
 	menuentry "${FILENAME_ISO}" --id mfsbsd {
 EOF
 	grub_access_lines "$(dirname "$1")" >>"${GRUB_TEMP}"
-	if [ -n "${RELOCATOR_FIX}" ]; then
-		printf '\t\tinsmod ($mfsbsd_dev)%s\n' "$(grub_rel_path "${RELOCATOR_FIX}")" >>"${GRUB_TEMP}"
-	fi
+	for _mod in ${RELOCATOR_FIX} ${BSD_FIX}; do
+		printf '\t\tinsmod ($mfsbsd_dev)%s\n' "$(grub_rel_path "${_mod}")" >>"${GRUB_TEMP}"
+	done
 	cat << EOF >>"${GRUB_TEMP}"
 		set isofile="(\$mfsbsd_dev)${_iso_rel}"
 		loopback loop \$isofile
@@ -1324,11 +1344,15 @@ if can_boot_once; then
 fi
 
 RELOCATOR_FIX=""
+BSD_FIX=""
 ESP_DIR=""
 START_WITH="" # what starts MfsBSD: grub or firmware
 if [ "${BOOT_MODE}" = "bios" ]; then
 	# Legacy BIOS: GRUB starts the kernel itself
 	make_fixed_relocator "${DIR_ISO}"
+	for _dir in /boot/grub/i386-pc /boot/grub2/i386-pc; do
+		[ -n "${BSD_FIX}" ] || make_fixed_bsd "${_dir}" "${DIR_ISO}"
+	done
 	write_grub_kfreebsd "${DIR_ISO}/${FILENAME_ISO}"
 	START_WITH="grub"
 	echo "GRUB config written (kfreebsd, BIOS mode)"
@@ -1348,6 +1372,7 @@ fi
 if [ -z "${START_WITH}" ] && [ -n "${GRUB_MKCONFIG}" ] && ensure_efi_grub_modules; then
 	# UEFI without room on the ESP: GRUB starts the kernel itself
 	echo "Using kfreebsd method for UEFI boot"
+	make_fixed_bsd "${GRUB_DIR}/x86_64-efi" "${DIR_ISO}"
 	write_grub_kfreebsd "${DIR_ISO}/${FILENAME_ISO}"
 	START_WITH="grub"
 	echo "GRUB config written (kfreebsd, UEFI mode)"
