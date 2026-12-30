@@ -25,7 +25,7 @@ MFSBSD_FUNCTIONS_ONLY=1
 # shellcheck source=install_mfsbsd_iso.sh
 . "${LIB}"
 
-version_script="2.1"
+version_script="2.2"
 
 URL_IMG="https://mfsbsd.vx.sk/files/images/14/amd64/mfsbsd-14.2-RELEASE-amd64.img"
 DISK=""
@@ -302,10 +302,66 @@ put_settings() {
 	text_at "$1" | cmp -s - loader.txt
 }
 
-image_sum() {
-	# Print the md5 sum of the first IMG_BLOCKS blocks of file or disk $1
-	# shellcheck disable=SC2086
-	dd if="$1" bs=4096 count="${IMG_BLOCKS}" $2 2>/dev/null | md5sum | cut -d ' ' -f 1
+copy_tools() {
+	# While the disk is overwritten, no program can be read from it: only what
+	# is in the memory by chance still starts. So the programs for the last step
+	# go into the memory first, with their libraries, and so does the shell.
+	# RAM_LD is the command that starts them: the dynamic loader from there.
+	mkdir ram
+	RAM_LD=""
+	for _p in sh dd md5sum sleep; do
+		_f=$(readlink -f "$(command -v "${_p}")")
+		cp "${_f}" "ram/${_p}" || return 1
+		for _l in $(ldd "${_f}" 2>/dev/null |
+			sed -n 's/.*=> *\(\/[^ ]*\).*/\1/p; s/^[[:space:]]*\(\/[^ ]*\) (.*/\1/p'); do
+			cp "${_l}" ram/ || return 1
+			case "${_l##*/}" in
+			ld-* | ld.so* | ld64*) RAM_LD="ram/${_l##*/} --library-path ram" ;;
+			esac
+		done
+	done
+
+	cat >ram/write.sh <<-'EOF_WRITE'
+		# Usage: write.sh check|write
+		run() {
+			_p="$1"
+			shift
+			${RAM_LD} "ram/${_p}" "$@"
+		}
+
+		# the md5 sum of as many bytes of file or disk $1 as the image has
+		sum() {
+			run dd if="$1" bs=4096 count="${IMG_BLOCKS}" $2 2>/dev/null | run md5sum | {
+				read -r _sum _rest
+				echo "${_sum}"
+			}
+		}
+
+		if [ "$1" = "check" ]; then
+			run sleep 0 && [ "$(sum mfsbsd.img)" = "${IMG_SUM}" ]
+			exit
+		fi
+
+		for _try in 1 2 3; do
+			run dd if=mfsbsd.img of="/dev/${DISK}" bs=1M conv=fsync 2>/dev/null
+			if [ "$(sum "/dev/${DISK}" iflag=direct)" = "${IMG_SUM}" ]; then
+				echo "Written and checked. The server restarts now, this connection will be lost."
+				run sleep 2
+				# nothing may have been written to the disk meanwhile
+				if [ "$(sum "/dev/${DISK}" iflag=direct)" = "${IMG_SUM}" ]; then
+					echo b >/proc/sysrq-trigger
+					run sleep 60
+				fi
+			fi
+			echo "${DISK} differs from the image (attempt ${_try} of 3)" >&2
+			run sleep 1
+		done
+		echo "ERROR: the image could not be written to ${DISK}, the server will not start from it." >&2
+		exit 1
+	EOF_WRITE
+	LC_ALL=C # no locale files from the disk
+	export LC_ALL RAM_LD IMG_BLOCKS IMG_SUM DISK
+	${RAM_LD} ram/sh ram/write.sh check
 }
 
 writable_mounts() {
@@ -331,27 +387,16 @@ stop_writes() {
 		mount -o remount,ro "${_m}" 2>/dev/null || fsfreeze -f "${_m}" ||
 			exit_error "${_m} cannot be made read-only. Nothing was written to ${DISK}. Restart the server."
 	done
-	sleep 2 # software RAID writes its state a moment later
-}
-
-write_and_restart() {
-	# The rest runs from the memory: the shell has read this function already,
-	# and dd, md5sum and cut were used a moment ago.
-	set +e
-	for _try in 1 2 3; do
-		dd if="${IMG}" of="/dev/${DISK}" bs=1M conv=fsync 2>/dev/null
-		if [ "$(image_sum "/dev/${DISK}" iflag=direct)" = "${IMG_SUM}" ]; then
-			echo "Written and checked. The server restarts now, this connection will be lost."
-			sleep 2
-			echo b >/proc/sysrq-trigger
-			sleep 60
+	# A filesystem that finds foreign data on its disk marks itself as damaged,
+	# although it is read-only: ext4 writes its superblock then, into the new
+	# image. It does not do that if the kernel takes its partition as read-only.
+	for _dev in $(awk '$1 ~ "^/dev/" { print $1 }' /proc/mounts | sort -u); do
+		_dev=$(readlink -f "${_dev}")
+		if [ -b "${_dev}" ] && [ "${_dev}" != "/dev/${DISK}" ]; then
+			blockdev --setro "${_dev}" || true
 		fi
-		echo "${DISK} differs from the image (attempt ${_try} of 3)" >&2
-		sleep 1
 	done
-	trap - EXIT
-	echo "ERROR: the image could not be written to ${DISK}, the server will not start from it." >&2
-	exit 1
+	sleep 2 # software RAID writes its state a moment later
 }
 
 # The boot code of FreeBSD 15.2 for make_iso_bootable: /boot/pmbr (440 bytes) and
@@ -575,7 +620,8 @@ if [ "${KEEP_SETTINGS}" = "0" ]; then
 		exit_error "The settings could not be written into the image: its /boot/loader.conf was not found or is too short. With -k the image is used as it is. Nothing was changed."
 	print_network_settings
 fi
-IMG_SUM=$(image_sum "${IMG}")
+IMG_SUM=$(md5sum <"${IMG}" | cut -d ' ' -f 1)
+copy_tools || exit_error "The programs for writing do not start from the memory. Nothing was changed."
 
 echo
 echo "Image: ${FILENAME_IMG}"
@@ -593,4 +639,5 @@ if [ "${ASSUME_YES}" = "0" ]; then
 fi
 
 stop_writes
-write_and_restart
+# shellcheck disable=SC2086
+exec ${RAM_LD} ram/sh ram/write.sh write
