@@ -25,7 +25,7 @@ MFSBSD_FUNCTIONS_ONLY=1
 # shellcheck source=install_mfsbsd_iso.sh
 . "${LIB}"
 
-version_script="2.2"
+version_script="2.3"
 
 URL_IMG="https://mfsbsd.vx.sk/files/images/14/amd64/mfsbsd-14.2-RELEASE-amd64.img"
 DISK=""
@@ -306,66 +306,78 @@ copy_tools() {
 	# While the disk is overwritten, no program can be read from it: only what
 	# is in the memory by chance still starts. So the programs for the last step
 	# go into the memory first, with their libraries, and so does the shell.
-	# RAM_LD is the command that starts them: the dynamic loader from there.
+	# A program names its dynamic loader by a path on the disk. In the copies it
+	# is replaced by "ram/ld", which is taken from the current directory. To run
+	# the loader itself ("ld-linux.so.2 ram/dd") is not enough: dd, md5sum and
+	# sleep of Ubuntu 26.04 (uutils) refuse to start that way. Their dd cannot
+	# read a disk past the cache either, so the GNU ones are taken, which are
+	# there too, as gnudd and so on.
 	mkdir ram
-	RAM_LD=""
 	for _p in sh dd md5sum sleep; do
-		_f=$(readlink -f "$(command -v "${_p}")")
+		_f=$(command -v "gnu${_p}" || command -v "${_p}")
+		_f=$(readlink -f "${_f}")
 		cp "${_f}" "ram/${_p}" || return 1
-		for _l in $(ldd "${_f}" 2>/dev/null |
-			sed -n 's/.*=> *\(\/[^ ]*\).*/\1/p; s/^[[:space:]]*\(\/[^ ]*\) (.*/\1/p'); do
+		for _l in $(ldd "${_f}" 2>/dev/null | sed -n 's/.*=> *\(\/[^ ]*\).*/\1/p'); do
 			cp "${_l}" ram/ || return 1
-			case "${_l##*/}" in
-			ld-* | ld.so* | ld64*) RAM_LD="ram/${_l##*/} --library-path ram" ;;
-			esac
 		done
+		# the first such text in the file is the path of the loader; a static
+		# program has none and needs none
+		_ld=$(LC_ALL=C grep -abo '/[A-Za-z0-9_/.-]*/ld[A-Za-z0-9_.-]*' "ram/${_p}" | head -n 1)
+		if [ -n "${_ld}" ] && [ -f "${_ld#*:}" ]; then
+			cp "${_ld#*:}" ram/ld || return 1
+			printf 'ram/ld\000' | dd of="ram/${_p}" bs=1 seek="${_ld%%:*}" conv=notrunc 2>/dev/null
+		fi
+		# With this variable the loader only lists the files it takes
+		if LD_LIBRARY_PATH=ram LD_TRACE_LOADED_OBJECTS=1 "ram/${_p}" </dev/null 2>/dev/null |
+			sed 's/.*=> *//' | grep '^[[:space:]]*/'; then
+			return 1
+		fi
 	done
 
 	cat >ram/write.sh <<-'EOF_WRITE'
 		# Usage: write.sh check|write
-		run() {
-			_p="$1"
-			shift
-			${RAM_LD} "ram/${_p}" "$@"
-		}
 
 		# the md5 sum of as many bytes of file or disk $1 as the image has
 		sum() {
 			_mb=$((IMG_BLOCKS / 256))
 			{
-				run dd if="$1" bs=1M count="${_mb}" $2 2>/dev/null
-				run dd if="$1" bs=4096 skip="$((_mb * 256))" count="$((IMG_BLOCKS % 256))" $2 2>/dev/null
-			} | run md5sum | {
+				ram/dd if="$1" bs=1M count="${_mb}" $2 2>/dev/null
+				ram/dd if="$1" bs=4096 skip="$((_mb * 256))" count="$((IMG_BLOCKS % 256))" $2 2>/dev/null
+			} | ram/md5sum | {
 				read -r _sum _rest
 				echo "${_sum}"
 			}
 		}
 
 		if [ "$1" = "check" ]; then
-			run sleep 0 && [ "$(sum mfsbsd.img)" = "${IMG_SUM}" ]
+			ram/sleep 0 && [ "$(sum mfsbsd.img)" = "${IMG_SUM}" ]
 			exit
 		fi
 
 		for _try in 1 2 3; do
-			run dd if=mfsbsd.img of="/dev/${DISK}" bs=1M conv=fsync 2>/dev/null
+			ram/dd if=mfsbsd.img of="/dev/${DISK}" bs=1M conv=fsync 2>/dev/null
 			if [ "$(sum "/dev/${DISK}" iflag=direct)" = "${IMG_SUM}" ]; then
 				echo "Written and checked. The server restarts now, this connection will be lost."
-				run sleep 2
+				ram/sleep 2
 				# nothing may have been written to the disk meanwhile
 				if [ "$(sum "/dev/${DISK}" iflag=direct)" = "${IMG_SUM}" ]; then
 					echo b >/proc/sysrq-trigger
-					run sleep 60
+					ram/sleep 60
 				fi
 			fi
 			echo "${DISK} differs from the image (attempt ${_try} of 3)" >&2
-			run sleep 1
+			ram/sleep 1
 		done
 		echo "ERROR: the image could not be written to ${DISK}, the server will not start from it." >&2
 		exit 1
 	EOF_WRITE
 	LC_ALL=C # no locale files from the disk
-	export LC_ALL RAM_LD IMG_BLOCKS IMG_SUM DISK
-	${RAM_LD} ram/sh ram/write.sh check
+	export LC_ALL IMG_BLOCKS IMG_SUM DISK
+	LD_LIBRARY_PATH=ram ram/sh ram/write.sh check || return 1
+	# the written disk is read past the cache, in blocks of both sizes
+	for _bs in 1048576 4096; do
+		[ "$(LD_LIBRARY_PATH=ram ram/dd if="/dev/${DISK}" bs="${_bs}" count=1 iflag=direct 2>/dev/null | wc -c)" -eq "${_bs}" ] || return 1
+	done
 }
 
 writable_mounts() {
@@ -625,7 +637,7 @@ if [ "${KEEP_SETTINGS}" = "0" ]; then
 	print_network_settings
 fi
 IMG_SUM=$(md5sum <"${IMG}" | cut -d ' ' -f 1)
-copy_tools || exit_error "The programs for writing do not start from the memory. Nothing was changed."
+copy_tools || exit_error "The programs for the last step (sh, dd, md5sum, sleep) do not work from the memory. Nothing was changed."
 
 echo
 echo "Image: ${FILENAME_IMG}"
@@ -643,5 +655,5 @@ if [ "${ASSUME_YES}" = "0" ]; then
 fi
 
 stop_writes
-# shellcheck disable=SC2086
-exec ${RAM_LD} ram/sh ram/write.sh write
+export LD_LIBRARY_PATH=ram
+exec ram/sh ram/write.sh write
